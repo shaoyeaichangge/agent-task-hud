@@ -35,7 +35,7 @@ C_BG_HOVER= "#252632"     # --ux-surface-3
 C_BORDER  = "#33344A"     # --ux-line-2 近似
 C_HILITE  = "#3D3F58"
 C_TEXT    = "#F4F0E8"     # --ux-ink（暖白，不是纯白）
-C_DONE    = "#6E6B7C"     # --ux-ink-3
+C_DONE    = "#8A8794"     # 完成态文字（比 ink-3 亮一档，否则删除线看不见）
 C_SUB     = "#A8A5B3"     # --ux-ink-2
 C_FAINT   = "#6E6B7C"     # --ux-ink-3
 C_TRACK   = "#252632"     # --ux-surface-3
@@ -167,6 +167,8 @@ class WNDCLASSW(ctypes.Structure):
 
 _tray_proc_ref = None      # 必须保住引用，否则回调被 GC 掉会直接崩
 _tray_hwnd = None
+_tray_tid = None
+_tray_nid = None
 
 
 def promote_tray_icon(tip):
@@ -219,9 +221,10 @@ def promote_tray_icon(tip):
 
 def start_tray(icon_path, tip, out_queue):
     """独立线程建隐藏窗口挂托盘图标；点击事件通过 queue 回主线程处理。"""
-    global _tray_proc_ref, _tray_hwnd
+    global _tray_proc_ref, _tray_hwnd, _tray_tid, _tray_nid
 
     def run():
+        global _tray_hwnd, _tray_tid, _tray_nid
         u = ctypes.windll.user32
         k = ctypes.windll.kernel32
         s = ctypes.windll.shell32
@@ -233,16 +236,12 @@ def start_tray(icon_path, tip, out_queue):
         s.Shell_NotifyIconW.argtypes = [wintypes.DWORD,
                                         ctypes.POINTER(NOTIFYICONDATAW)]
 
-        def proc(hwnd, msg, wparam, lparam):
-            # 尽量瘦：托盘消息全部在下面的循环里截获，不经过这个跨线程回调。
-            # 之前在这里处理点击事件，ctypes 回调 + 多线程偶发
-            # PyEval_RestoreThread 致命错误，进程无声消失。
-            if msg == WM_DESTROY:
-                u.PostQuitMessage(0)
-                return 0
-            return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+        # 直接把系统自带的 DefWindowProc 当地址塞进去，不注册任何 Python 回调。
+        # 之前用 WNDPROC(proc) 会让每个窗口消息都回到 Python，跨线程 + GIL 下
+        # 偶发 fatal（进程无声消失，日志都来不及写）。
+        addr = ctypes.cast(u.DefWindowProcW, ctypes.c_void_p).value
+        _tray_proc_ref = WNDPROC(addr)
 
-        _tray_proc_ref = WNDPROC(proc)
         hinst = k.GetModuleHandleW(None)
         cls = "AgentTaskHudTrayWnd"
         wc = WNDCLASSW()
@@ -252,6 +251,7 @@ def start_tray(icon_path, tip, out_queue):
         u.RegisterClassW(ctypes.byref(wc))
         hwnd = u.CreateWindowExW(0, cls, "", 0, 0, 0, 0, 0, None, None, hinst, None)
         if not hwnd:
+            log_line("托盘窗口创建失败")
             return
 
         nid = NOTIFYICONDATAW()
@@ -268,6 +268,8 @@ def start_tray(icon_path, tip, out_queue):
         ok = s.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
         log_line(f"托盘图标注册: {'成功' if ok else '失败'}  hwnd={hwnd}")
         _tray_hwnd = hwnd
+        _tray_tid = k.GetCurrentThreadId()
+        _tray_nid = nid
         if ok:
             # shell 建条目有延迟，等它写好再改 IsPromoted
             time.sleep(0.7)
@@ -386,7 +388,7 @@ class TaskHUD:
         self.f_big = tkfont.Font(family=self.family, size=13)
         self.f_num = tkfont.Font(family=self.latin, size=24, weight="bold")
         self.f_row = tkfont.Font(family=self.family, size=11)
-        self.f_done = tkfont.Font(family=self.family, size=11, overstrike=1)
+        self.f_done = tkfont.Font(family=self.family, size=11)
         self.f_tiny = tkfont.Font(family=self.family, size=9)
         self.f_tag = tkfont.Font(family=self.family, size=9)
         self.f_plus = tkfont.Font(family=self.latin, size=14)
@@ -823,12 +825,20 @@ class TaskHUD:
         """只有点右上角 × 才走到这里。退出前落盘并留痕。"""
         self.save()
         log_line("用户点击关闭按钮 → 正常退出")
-        # 让托盘线程删掉图标再退出，否则会留个死图标在托盘里
-        if _tray_hwnd:
-            try:
-                ctypes.windll.user32.PostMessageW(_tray_hwnd, 0x0010, 0, 0)  # WM_CLOSE
-            except Exception:
-                pass
+        # 让托盘线程删掉图标再退出，否则会留个死图标在托盘里。
+        # 现在窗口过程是系统 DefWindowProc，不会再替我们 PostQuitMessage，
+        # 所以直接删图标 + 给线程发 WM_QUIT。
+        try:
+            if _tray_nid is not None:
+                ctypes.windll.shell32.Shell_NotifyIconW(
+                    NIM_DELETE, ctypes.byref(_tray_nid))
+        except Exception:
+            pass
+        try:
+            if _tray_tid:
+                ctypes.windll.user32.PostThreadMessageW(_tray_tid, 0x0012, 0, 0)
+        except Exception:
+            pass
         self.root.destroy()
 
     def on_double(self, e):
@@ -1375,6 +1385,21 @@ class TaskHUD:
                                          font=font)
                 if animating:
                     self._anim_items["text_item"] = tid
+                elif is_done:
+                    # 014 原版是 2px 圆头删除线；字体自带的只有 1px，暗底上几乎看不见
+                    if nl == 1:
+                        tw = font.measure(disp)
+                        if tw > 0:
+                            cv.create_line(64, cy + 1, 64 + tw, cy + 1,
+                                           fill=C_DONE, width=2, capstyle="round")
+                    else:
+                        ttop2 = cy - (lh * nl) // 2
+                        for k, seg in enumerate(disp.split("\n")):
+                            tw = font.measure(seg)
+                            if tw > 0:
+                                lyy = ttop2 + lh * k + lh // 2 + 1
+                                cv.create_line(64, lyy, 64 + tw, lyy,
+                                               fill=C_DONE, width=2, capstyle="round")
 
             # 删除（平时很淡，悬停才亮）
             did = cv.create_text(W - 17, cy, text="×", fill=C_DEL, font=self.f_row)

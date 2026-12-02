@@ -1,5 +1,9 @@
 # 任务贴片 — 屏幕角落的待办小本子
 
+<p align="center">
+  <img src="docs/preview@2x.png" width="384" alt="任务贴片界面：4 条任务，一条已完成并加删除线，右上角是 1/4 进度环">
+</p>
+
 一个常驻屏幕角落的小窗，用来记"我现在手上几摊活"。
 
 打勾就完事，能给每件事标一个你在用的 agent 平台，
@@ -11,18 +15,15 @@
 
 ## 启动
 
-**需要 Windows + Python 3.8 以上，且 Python 带 tkinter**（官方安装包默认带；
-某些精简版 Anaconda 或 Microsoft Store 版可能缺失）。
-
-双击 **`启动贴片.bat`**。启动器会按顺序在常见位置找 `pythonw.exe`：
-Anaconda、Miniconda、`%LOCALAPPDATA%\Programs\Python\Python31x`。
-
-如果你的 Python 装在别处，用记事本打开 `启动贴片.bat`，把顶部那行
-`set "PY=..."` 改成你的 `pythonw.exe` 完整路径即可。
+双击 **`启动贴片.bat`**。
 
 窗口默认出现在**屏幕右上角**。按住任意空白处拖动可换位置，松手后自动记住。
 
-想开机自动出现：右键窗口 → 勾选「开机自启」。
+> **注意**：这台机器默认的 `python` 没带 tkinter（界面库），所以启动器会自动
+> 去找 Anaconda 里的 `pythonw.exe`（`E:\Program Files\Anaconda3\`）。
+> 哪天 Anaconda 挪位置了，用记事本打开 `启动贴片.bat`，改顶部那行 `set "PY=..."`。
+
+想开机自动出现：右键 → 勾选「开机自启」。
 
 ---
 
@@ -89,8 +90,8 @@ Anaconda、Miniconda、`%LOCALAPPDATA%\Programs\Python\Python31x`。
 
 ### 和 014 原版的对应关系
 
-第一版做得太简——只抄了落勾动效，漏掉了原版的视觉主角：右上角那个 48px 进度环。
-补齐后逐项对齐：
+第一版做得太简，被指出"跟 014 差很多"。差异根源是**漏掉了原版的视觉主角**——
+右上角那个 48px 进度环。补齐后逐项对齐：
 
 | 项 | 014 原版 | 当前实现 |
 |---|---|---|
@@ -193,13 +194,7 @@ WorkBuddy 蓝、Gemini 紫。完成的任务标签也会一起变灰。
 在终端查看当前任务（不开窗口）：
 
 ```bat
-pythonw task_hud.pyw --dump
-```
-
-想用另一份配置调试（不动你的真实数据）：
-
-```bat
-pythonw task_hud.pyw --config test.json
+"E:\Program Files\Anaconda3\python.exe" task_hud.pyw --dump
 ```
 
 ---
@@ -224,15 +219,3 @@ pythonw task_hud.pyw --config test.json
 - 无边框窗口在极少数多显示器 / 高 DPI 组合下位置可能偏，拖一下就好。
 - 任务没有分类、没有截止日期、没有提醒——刻意保持简单。要那些功能的话，
   这个工具就不合适了。
-
----
-
-## 依赖
-
-**零第三方依赖。** 只用 Python 标准库（`tkinter`、`ctypes`、`json`、`threading`）。
-托盘图标、全局热键、圆角窗口、透明背景全部用 `ctypes` 直接调 Win32 API 实现，
-没有 `pystray`、没有 `PyQt`、没有 `pywin32`。
-
-## License
-
-[MIT](LICENSE)
