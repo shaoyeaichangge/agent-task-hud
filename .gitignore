@@ -1,0 +1,17 @@
+# 你的任务数据、日志、图标缓存
+hud_config.json
+hud.log
+error.log
+_test_cfg.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
