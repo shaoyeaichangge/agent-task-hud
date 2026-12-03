@@ -150,4 +150,3 @@ WorkBuddy 蓝、Gemini 蓝。完成的任务标签也会一起变灰。
 
 纯本地小工具，[MIT 协议](LICENSE)，随便用。
 
-> AI生成
