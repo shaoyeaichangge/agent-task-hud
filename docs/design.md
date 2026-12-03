@@ -1,28 +1,37 @@
 # 视觉设计说明
 
-这一页是开发笔记，记录配色来源、与参考实现的对应关系和动效细节。
-普通用户看 README 就够了，不用读这里。
+这一页是开发笔记，记录配色来源和动效细节。普通用户看 README 就够了，不用读这里。
 
-## 配色 token
+## 配色
 
-取自 **lucian-uxui-prompt** 的 `--ux-*` 设计 token（480 个元素的开源库）：
+取自 **steipete/CodexBar**（`Sources/CodexBarCore/Providers/` 各 provider descriptor 的色值）：
+界面骨架用暖调中性色，每家平台一个高饱和品牌强调色。
 
 | 用途 | 值 | 来源 |
 |---|---|---|
-| 底板 | `#1A1B25` | `--ux-surface-2` |
-| 悬停 | `#252632` | `--ux-surface-3` |
-| 主文字 | `#F4F0E8` | `--ux-ink`（暖白，不是纯白） |
-| 次文字 | `#A8A5B3` | `--ux-ink-2` |
-| 弱文字 | `#6E6B7C` | `--ux-ink-3` |
-| 强调 | `#B7A4FF` | `--ux-accent`（淡紫） |
-| 次强调 | `#7DB4FF` | `--ux-accent-2`（淡蓝） |
-| 完成 | `#7EE8C0` | `--ux-mint` |
+| 底板 | `#141413` | Claude descriptor 近黑暖底 |
+| 悬停 | `#232120` | 暖灰 |
+| 主文字 | `#F0EEE6` | Claude descriptor 暖白 |
+| 次文字 | `#B8B5AC` | 暖灰 |
+| 强调 | `#D97757` | Claude 赤陶橙 |
+| 次强调 | `#E0942E` | Claude descriptor 琥珀 |
+| 完成 | `#1FC798` | Codex descriptor burn-down 薄荷绿 |
 
-关键是**暖白字 + 紫调底**，而不是常见的冷灰白。整体圆角 24px。
+平台胶囊前景/底色：
+
+| 平台 | 前景 | 底色 |
+|---|---|---|
+| Claude | `#D97757` | `#3A2A22` |
+| Codex | `#736BD4` | `#2A2540` |
+| Cursor | `#F54E00` | `#3A2418` |
+| WorkBuddy | `#4E6EF2` | `#1C2440` |
+| Gemini | `#4285F4` | `#1C2A44` |
+
+关键是**暖白字 + 暖近黑底 + 赤陶橙强调**，而不是冷灰。整体圆角 24px。
 
 ## 和 014 原版的对应关系
 
-参考实现是 lucian-uxui-prompt 的 `014-checkbox-ink`（330px 宽的独立卡片，
+勾选动效参考 lucian-uxui-prompt 的 `014-checkbox-ink`（330px 宽的独立卡片，
 只放"任务名 + 时间标签"，右上角 48px 进度环是视觉主角）。逐项对齐：
 
 | 项 | 014 原版 | 当前实现 |

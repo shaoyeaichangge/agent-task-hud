@@ -141,8 +141,10 @@ WorkBuddy 蓝、Gemini 紫。完成的任务标签也会一起变灰。
 
 ## 视觉设计
 
-配色和动效取自 **lucian-uxui-prompt** 的 `--ux-*` 设计 token（紫调底 + 暖白字），
-勾选动效参考其 014-checkbox-ink 元素。细节见 [docs/design.md](docs/design.md)。
+配色取自 **CodexBar**（steipete/CodexBar）的 provider 品牌色体系：暖近黑底 `#141413` +
+暖白字 `#F0EEE6`，强调色用 Claude 的赤陶橙 `#D97757`，各家平台胶囊走各自的品牌色
+（Claude 橙 / Codex 紫 / Cursor 橙 / WorkBuddy 蓝 / Gemini 蓝）。勾选动效参考其设计细节，
+详见 [docs/design.md](docs/design.md)。
 
 ---
 

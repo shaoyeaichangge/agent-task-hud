@@ -27,25 +27,25 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONF_PATH = os.path.join(APP_DIR, "hud_config.json")
 
 # ---------------------------------------------------------------- 外观 ----
-# 色板取自 lucian-uxui-prompt 的 --ux-* 深色 token：
-# 近黑底、暖白字、紫蓝强调，而不是冷灰。
+# CodexBar 风格：暖近黑底 + 暖白字 + Claude 赤陶橙强调（取自 steipete/CodexBar
+# 源码中的 Claude/Codex/Gemini descriptor 色值），而不是冷灰。
 
-C_BG      = "#1A1B25"     # --ux-surface-2
-C_BG_HOVER= "#252632"     # --ux-surface-3
-C_BORDER  = "#33344A"     # --ux-line-2 近似
-C_HILITE  = "#3D3F58"
-C_TEXT    = "#F4F0E8"     # --ux-ink（暖白，不是纯白）
-C_DONE    = "#8A8794"     # 完成态文字（比 ink-3 亮一档，否则删除线看不见）
-C_SUB     = "#A8A5B3"     # --ux-ink-2
-C_FAINT   = "#6E6B7C"     # --ux-ink-3
-C_TRACK   = "#252632"     # --ux-surface-3
-C_ADD     = "#B7A4FF"     # --ux-accent（淡紫）
-C_ADD2    = "#7DB4FF"     # --ux-accent-2（淡蓝）
-C_MINT    = "#7EE8C0"     # --ux-mint
-C_DEL     = "#5C5966"
-C_DEL_HOT = "#FF7D8C"     # --ux-danger
-C_HOVER_BG= "#252632"
-C_INK_FILL= "#8B6CFF"     # 勾选圈填充（渐变的紫端）
+C_BG      = "#141413"     # 暖近黑底（Claude descriptor #141413）
+C_BG_HOVER= "#232120"     # 暖灰悬停
+C_BORDER  = "#3A3835"     # 暖调分隔线
+C_HILITE  = "#3A3835"
+C_TEXT    = "#F0EEE6"     # 暖白（Claude descriptor #F0EEE6）
+C_DONE    = "#9A978E"     # 完成态文字（比次文字亮一档，否则删除线看不见）
+C_SUB     = "#B8B5AC"     # 暖灰次文字
+C_FAINT   = "#6E6B66"
+C_TRACK   = "#232120"
+C_ADD     = "#D97757"     # Claude 赤陶橙（强调）
+C_ADD2    = "#E0942E"     # 琥珀（次强调）
+C_MINT    = "#1FC798"     # Codex burn-down 薄荷绿（完成色）
+C_DEL     = "#6E6B66"
+C_DEL_HOT = "#E06450"     # 暖红删除热点
+C_HOVER_BG= "#232120"
+C_INK_FILL= "#D97757"     # 勾选圈填充赤陶橙
 
 KEY = "#010203"          # 透明色键，抠圆角用
 
@@ -64,15 +64,15 @@ MAX_ROWS = 10
 HOTKEY_VK = 0x48
 HOTKEY_LABEL = "Ctrl+Alt+H"
 
-# 平台清单：key, 显示名, 前景色, 胶囊底色（lucian --ux-* 色系）
+# 平台清单：key, 显示名, 前景色, 胶囊底色（CodexBar 各 provider 品牌色）
 PLATFORMS = [
-    ("claude",    "Claude",    "#FFB26B", "#3A2A1C"),
-    ("codex",     "Codex",     "#7EE8C0", "#14322A"),
-    ("cursor",    "Cursor",    "#B7A4FF", "#2A2440"),
-    ("workbuddy", "WorkBuddy", "#7DB4FF", "#182A3E"),
-    ("gemini",    "Gemini",    "#D99BFF", "#2E1F3A"),
-    ("other",     "其他",      "#A8A5B3", "#26262F"),
-    ("none",      "未标记",    "#6E6B7C", "#20212B"),
+    ("claude",    "Claude",    "#D97757", "#3A2A22"),
+    ("codex",     "Codex",     "#736BD4", "#2A2540"),
+    ("cursor",    "Cursor",    "#F54E00", "#3A2418"),
+    ("workbuddy", "WorkBuddy", "#4E6EF2", "#1C2440"),
+    ("gemini",    "Gemini",    "#4285F4", "#1C2A44"),
+    ("other",     "其他",      "#B8B5AC", "#2A2826"),
+    ("none",      "未标记",    "#6E6B66", "#232120"),
 ]
 PLAT_MAP = {k: (name, fg, bg) for k, name, fg, bg in PLATFORMS}
 
@@ -542,10 +542,19 @@ class TaskHUD:
         except Exception:
             pass
 
+    def _assert_topmost(self):
+        """把窗口重新压回 Z 序最顶：只动 Z 序，不抢焦点、不动位置。"""
+        hwnd = int(self.root.frame(), 16)
+        u = ctypes.windll.user32
+        u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+        self.root.attributes("-topmost", True)
+
     def _watchdog(self):
         """兜底：不是用户主动隐藏、却看不见了，就把它拉回来。
 
         无边框 + 分层窗口在某些操作后会莫名不可见，这个每 1.5s 扫一次。
+        另：置顶窗口之间也分上下 Z 序，别的置顶小工具可能把贴片压在下面，
+        可见但被盖住时同样要拉回最前。
         """
         try:
             if not self.user_hidden:
@@ -554,9 +563,15 @@ class TaskHUD:
                 if not u.IsWindowVisible(hwnd):
                     log_line("看门狗：窗口意外不可见 → 已恢复")
                     u.ShowWindow(hwnd, 5)
-                    u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
-                    self.root.attributes("-topmost", True)
+                    self._assert_topmost()
                     self.ensure_visible()
+                else:
+                    above = u.GetWindow(hwnd, 3)  # GW_HWNDPREV：Z 序里上面的窗口
+                    covered = above != 0 and bool(
+                        u.GetWindowLongW(above, -20) & 0x00000008)  # WS_EX_TOPMOST
+                    if covered:
+                        log_line("看门狗：窗口被其他置顶窗口压住 → 已拉回最前")
+                        self._assert_topmost()
         except Exception:
             pass
         try:
