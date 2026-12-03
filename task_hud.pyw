@@ -296,6 +296,22 @@ def start_tray(icon_path, tip, out_queue):
     threading.Thread(target=run, daemon=True).start()
 
 
+def virtual_screen_bounds():
+    """返回虚拟桌面的 (left, top, width, height)。
+
+    多屏下 Tk 的 winfo_screenwidth() 只给主屏尺寸；副屏如果在主屏左边，
+    它的坐标是负数。拖动时必须按虚拟桌面来夹，否则窗口过不去。
+    """
+    u = ctypes.windll.user32
+    vx = u.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+    vy = u.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+    vw = u.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+    vh = u.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+    if vw <= 0 or vh <= 0:
+        return 0, 0, u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    return vx, vy, vw, vh
+
+
 def log_line(msg):
     """退出/崩溃留痕，下次窗口不见了能查出是哪种情况。"""
     try:
@@ -407,10 +423,13 @@ class TaskHUD:
         self.entry.bind("<Return>", self.submit_entry)
         self.entry.bind("<Escape>", lambda e: self.close_entry())
 
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        # 落点合法性按虚拟桌面算，副屏的负坐标是合法的
+        vx, vy, vw, vh = virtual_screen_bounds()
+        sw = self.root.winfo_screenwidth()   # 仅用于默认落点：主屏右上角
         x, y = self.conf.get("x"), self.conf.get("y")
-        if x is None or y is None or not (0 <= x <= sw - 120) or not (0 <= y <= sh - 60):
+        if (x is None or y is None
+                or not (vx <= x <= vx + vw - 120)
+                or not (vy <= y <= vy + vh - 60)):
             x, y = sw - 380, 90
         self.pos = [int(x), int(y)]
         self.root.geometry(f"{self.size[0]}x{self.size[1]}+{self.pos[0]}+{self.pos[1]}")
@@ -762,24 +781,25 @@ class TaskHUD:
             self.moved = True
         x = self.root.winfo_pointerx() - self._drag[0]
         y = self.root.winfo_pointery() - self._drag[1]
-        # 死死夹在屏幕内。之前不夹，鼠标一快就把窗口拖到屏幕外，
-        # 窗口看不见、等于"自己消失了"，人还以为是被关掉。
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        # 夹在整个虚拟桌面内（含副屏的负坐标），不是只夹主屏
+        vx, vy, vw, vh = virtual_screen_bounds()
         w, h = self.size
-        x = max(0, min(x, sw - w))
-        y = max(0, min(y, sh - h))
+        x = max(vx, min(x, vx + vw - w))
+        y = max(vy, min(y, vy + vh - h))
         self.pos = [x, y]
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def ensure_visible(self):
-        """位置若跑到屏幕外（换显示器、分辨率变化、旧配置），拉回可见区。"""
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        """位置若跑到虚拟桌面外（换显示器、分辨率变化、旧配置），拉回可见区。
+
+        多屏时虚拟桌面坐标可能为负，不能用 0 当下界，否则副屏上的窗口
+        每次热键唤出都会被拽回主屏。
+        """
+        vx, vy, vw, vh = virtual_screen_bounds()
         w, h = self.size
         x, y = self.pos
-        nx = max(0, min(x, sw - w))
-        ny = max(0, min(y, sh - h))
+        nx = max(vx, min(x, vx + vw - w))
+        ny = max(vy, min(y, vy + vh - h))
         if (nx, ny) != (x, y):
             self.pos = [nx, ny]
             self.root.geometry(f"{w}x{h}+{nx}+{ny}")
