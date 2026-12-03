@@ -672,12 +672,14 @@ class TaskHUD:
         save_conf(self.conf)
 
     def sorted_tasks(self):
-        """按创建顺序固定排列。
+        """未完成的在前（按创建顺序），已完成的沉到底部（按完成时间）。
 
-        刻意不让已完成的任务沉底——一打勾就跳走的话，用户紧接着点下一项
-        很容易点错行。完成只是变灰划线、留在原位，攒多了用右键「清除已完成」收。
+        序号是"行号"不是"身份"，所以沉底之后剩下的会自动重排成 1、2、3。
         """
-        return list(self.tasks)
+        undone = [t for t in self.tasks if not t.get("done")]
+        done = [t for t in self.tasks if t.get("done")]
+        done.sort(key=lambda t: t.get("done_at") or 0)
+        return undone + done
 
     def pending_count(self):
         return sum(1 for t in self.tasks if not t.get("done"))
@@ -973,10 +975,17 @@ class TaskHUD:
         t["done_at"] = time.time() if t["done"] else None
         self.save()
         log_line(f"打勾 idx={idx} done={t['done']}")
-        self.anim_row = idx if t["done"] else None
-        self.render()
+
+        # 沉底后这一行的位置变了，动画要落在新位置上。
+        # 用 is 比较对象身份，避免内容相同的条目串号。
         if t["done"]:
-            self.play_check_anim(idx)
+            order2 = self.sorted_tasks()
+            self.anim_row = next((i for i, x in enumerate(order2) if x is t), None)
+        else:
+            self.anim_row = None
+        self.render()
+        if t["done"] and self.anim_row is not None:
+            self.play_check_anim(self.anim_row)
 
     def play_check_anim(self, idx):
         """落勾动效，抄 lucian-uxui-prompt 的 014-checkbox-ink：
@@ -1153,7 +1162,10 @@ class TaskHUD:
                 "created": time.time(),
             })
             self.save()
-            added = len(self.tasks) - 1
+            # 新任务排在「未完成区」的末尾，不是整个列表末尾。
+            # 用 is 比较身份，避免两条内容一样时 index() 匹配错。
+            newt = self.tasks[-1]
+            added = next((i for i, x in enumerate(self.sorted_tasks()) if x is newt), None)
         self.entry.delete(0, "end")
         self.render()
         if added is not None:
