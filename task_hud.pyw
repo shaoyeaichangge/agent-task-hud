@@ -21,31 +21,43 @@ import queue
 import ctypes
 import struct
 import threading
+import math
 from ctypes import wintypes
+
+# 对勾 / 进度环用 Pillow 4 倍超采样渲染抗锯齿——Tk 画布本身没有 AA，
+# 斜线和圆弧直接画全是像素阶梯。缺 Pillow 时退回画布原语（会有毛刺但能用）。
+try:
+    from PIL import Image as PILImage, ImageDraw as PILDraw, ImageTk
+    _HAS_PIL = True
+except Exception:
+    _HAS_PIL = False
+
+_GLYPH_CACHE = {}   # (kind, key) -> ImageTk.PhotoImage，防 GC
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONF_PATH = os.path.join(APP_DIR, "hud_config.json")
 
 # ---------------------------------------------------------------- 外观 ----
-# CodexBar 风格：暖近黑底 + 暖白字 + Claude 赤陶橙强调（取自 steipete/CodexBar
-# 源码中的 Claude/Codex/Gemini descriptor 色值），而不是冷灰。
+# X 风格：纯黑面板、清晰白字、中性灰层级与单一蓝色操作强调。
+# 平台识别只保留品牌色小点；大面积彩色胶囊会抢走任务正文的注意力。
 
-C_BG      = "#141413"     # 暖近黑底（Claude descriptor #141413）
-C_BG_HOVER= "#232120"     # 暖灰悬停
-C_BORDER  = "#3A3835"     # 暖调分隔线
-C_HILITE  = "#3A3835"
-C_TEXT    = "#F0EEE6"     # 暖白（Claude descriptor #F0EEE6）
-C_DONE    = "#9A978E"     # 完成态文字（比次文字亮一档，否则删除线看不见）
-C_SUB     = "#B8B5AC"     # 暖灰次文字
-C_FAINT   = "#6E6B66"
-C_TRACK   = "#232120"
-C_ADD     = "#D97757"     # Claude 赤陶橙（强调）
-C_ADD2    = "#E0942E"     # 琥珀（次强调）
-C_MINT    = "#1FC798"     # Codex burn-down 薄荷绿（完成色）
-C_DEL     = "#6E6B66"
-C_DEL_HOT = "#E06450"     # 暖红删除热点
-C_HOVER_BG= "#232120"
-C_INK_FILL= "#D97757"     # 勾选圈填充赤陶橙
+C_BG      = "#000000"
+C_BG_HOVER= "#0F1419"
+C_SURFACE = "#16181C"
+C_BORDER  = "#2F3336"
+C_HILITE  = "#2F3336"
+C_TEXT    = "#E7E9EA"
+C_DONE    = "#71767B"
+C_SUB     = "#A7B0B8"
+C_FAINT   = "#71767B"
+C_TRACK   = "#2F3336"
+C_ADD     = "#1D9BF0"
+C_ADD2    = "#4AABF5"
+C_MINT    = "#00BA7C"
+C_DEL     = "#71767B"
+C_DEL_HOT = "#F4212E"
+C_HOVER_BG= C_BG_HOVER
+C_INK_FILL= C_ADD
 
 KEY = "#010203"          # 透明色键，抠圆角用
 
@@ -55,10 +67,16 @@ KEY = "#010203"          # 透明色键，抠圆角用
 ALPHA_DEFAULT = 1.0
 ALPHA_CHOICES = [("不透明", 1.0), ("微透", 0.96), ("半透", 0.93), ("通透", 0.88)]
 
-ROW_H = 44
-HEAD_H = 72
-ADD_H = 40
+ROW_H = 48
+HEAD_H = 88
+ADD_H = 44
 MAX_ROWS = 10
+PANEL_W = 368
+CAPSULE_W = 236
+CAPSULE_H = 64
+CHECK_X = 26
+NUMBER_X = 48
+TEXT_X = 62
 
 # 全局展开/收起热键。Ctrl+Alt+L 在这台机器上被别的程序占了，实测 H 空闲。
 HOTKEY_VK = 0x48
@@ -151,7 +169,7 @@ class NOTIFYICONDATAW(ctypes.Structure):
     ]
 
 
-WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
                              wintypes.WPARAM, wintypes.LPARAM)
 
 
@@ -224,23 +242,60 @@ def start_tray(icon_path, tip, out_queue):
     global _tray_proc_ref, _tray_hwnd, _tray_tid, _tray_nid
 
     def run():
-        global _tray_hwnd, _tray_tid, _tray_nid
-        u = ctypes.windll.user32
-        k = ctypes.windll.kernel32
-        s = ctypes.windll.shell32
-        u.DefWindowProcW.restype = ctypes.c_void_p
+        global _tray_proc_ref, _tray_hwnd, _tray_tid, _tray_nid
+        # 显式声明全部指针返回值/参数：64 位下 ctypes 默认按 32 位 int 处理，
+        # 会截断 HINSTANCE、HWND 等句柄。
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        s = ctypes.WinDLL("shell32", use_last_error=True)
+        u.DefWindowProcW.restype = ctypes.c_ssize_t
         u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
                                      wintypes.WPARAM, wintypes.LPARAM]
-        u.DispatchMessageW.restype = ctypes.c_void_p
+        u.RegisterClassW.restype = wintypes.WORD
+        u.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        u.CreateWindowExW.restype = wintypes.HWND
+        u.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+        ]
+        u.GetMessageW.restype = wintypes.BOOL
+        u.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                  wintypes.UINT, wintypes.UINT]
+        u.TranslateMessage.restype = wintypes.BOOL
+        u.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.DispatchMessageW.restype = ctypes.c_ssize_t
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u.LoadImageW.restype = wintypes.HANDLE
+        u.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR,
+                                 wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                 wintypes.UINT]
+        k.GetModuleHandleW.restype = wintypes.HMODULE
+        k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k.GetCurrentThreadId.restype = wintypes.DWORD
         s.Shell_NotifyIconW.restype = wintypes.BOOL
         s.Shell_NotifyIconW.argtypes = [wintypes.DWORD,
                                         ctypes.POINTER(NOTIFYICONDATAW)]
 
-        # 直接把系统自带的 DefWindowProc 当地址塞进去，不注册任何 Python 回调。
-        # 之前用 WNDPROC(proc) 会让每个窗口消息都回到 Python，跨线程 + GIL 下
-        # 偶发 fatal（进程无声消失，日志都来不及写）。
-        addr = ctypes.cast(u.DefWindowProcW, ctypes.c_void_p).value
-        _tray_proc_ref = WNDPROC(addr)
+        def wnd_proc(hwnd, msg, wparam, lparam):
+            """托盘回调既可 SendMessage 直送，也可 PostMessage 入队，必须在这里接。"""
+            try:
+                if msg == WM_TRAYICON:
+                    ev = int(lparam) & 0xFFFF
+                    log_line(f"托盘点击事件: lParam={lparam} -> {hex(ev)}")
+                    if ev == WM_LBUTTONUP:
+                        out_queue.put("tray_toggle")
+                    elif ev == WM_RBUTTONUP:
+                        out_queue.put("tray_menu")
+                    return 0
+            except Exception as e:
+                log_line(f"托盘窗口过程异常: {e}")
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        # 只在这个托盘线程的窗口过程中做轻量处理：不碰 Tk，UI 操作一律 queue
+        # 回主线程。全局保住回调引用，避免被 GC；正确的 64 位签名避免栈破坏。
+        _tray_proc_ref = WNDPROC(wnd_proc)
 
         hinst = k.GetModuleHandleW(None)
         cls = "AgentTaskHudTrayWnd"
@@ -248,10 +303,14 @@ def start_tray(icon_path, tip, out_queue):
         wc.lpfnWndProc = _tray_proc_ref
         wc.hInstance = hinst
         wc.lpszClassName = cls
-        u.RegisterClassW(ctypes.byref(wc))
-        hwnd = u.CreateWindowExW(0, cls, "", 0, 0, 0, 0, 0, None, None, hinst, None)
+        atom = u.RegisterClassW(ctypes.byref(wc))
+        if not atom and ctypes.get_last_error() != 1410:  # ERROR_CLASS_ALREADY_EXISTS
+            log_line(f"托盘窗口类注册失败: {ctypes.get_last_error()}")
+            return
+        hwnd = u.CreateWindowExW(0, cls, "", 0, 0, 0, 0, 0,
+                                 None, None, hinst, None)
         if not hwnd:
-            log_line("托盘窗口创建失败")
+            log_line(f"托盘窗口创建失败: {ctypes.get_last_error()}")
             return
 
         nid = NOTIFYICONDATAW()
@@ -260,7 +319,7 @@ def start_tray(icon_path, tip, out_queue):
         nid.uID = 1
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_STATE
         nid.uCallbackMessage = WM_TRAYICON
-        nid.hIcon = u.LoadImageW(0, icon_path, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        nid.hIcon = u.LoadImageW(None, icon_path, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
         nid.szTip = tip
         # 清掉 NIS_HIDDEN，否则新图标会被塞进「^」折叠区，用户找不到
         nid.dwState = 0
@@ -278,16 +337,11 @@ def start_tray(icon_path, tip, out_queue):
         msg = wintypes.MSG()
         while True:
             r = u.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if r <= 0:
+            if r == -1:
+                log_line(f"托盘消息循环异常: {ctypes.get_last_error()}")
                 break
-            # 托盘点击在 Python 层直接截获，不 Dispatch 给窗口过程
-            if msg.message == WM_TRAYICON:
-                ev = int(msg.lParam) & 0xFFFF
-                if ev == WM_LBUTTONUP:
-                    out_queue.put("tray_toggle")
-                elif ev == WM_RBUTTONUP:
-                    out_queue.put("tray_menu")
-                continue
+            if r == 0:
+                break
             u.TranslateMessage(ctypes.byref(msg))
             u.DispatchMessageW(ctypes.byref(msg))
         s.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
@@ -353,6 +407,106 @@ def round_rect(cv, x1, y1, x2, y2, r, **kw):
     return cv.create_polygon(pts, smooth=True, **kw)
 
 
+def densify(pts, step=1.2):
+    """把折线细分到每段不超过 step 像素，供戳点用。"""
+    out = []
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        d = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+        n = max(1, int(d / step))
+        for k in range(n):
+            t = k / n
+            out.append((x0 + (x1 - x0) * t, y0 + (y1 - y0) * t))
+    out.append(pts[-1])
+    return out
+
+
+def stamp_path(cv, pts, color, r=2.2):
+    """沿折线密集戳小圆点，拼出平滑实心线。
+
+    Tk 画布没有抗锯齿，斜线/圆弧直接画全是阶梯毛刺；
+    沿线戳圆点，边缘过渡成伪平滑。返回 item id 列表。
+    """
+    ids = []
+    for x, y in pts:
+        ids.append(cv.create_oval(x - r, y - r, x + r, y + r,
+                                 fill=color, outline=""))
+    return ids
+
+
+def _hex_rgb(hexstr):
+    h = hexstr.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def smooth_check(u, color="#ffffff", size=40, scale=4):
+    """抗锯齿对勾：PIL 在 scale 倍画布上画线，缩回 1x。
+
+    u∈[0,1] 控制画到哪（0.45 处第一笔画完）——落勾动画逐帧用它。
+    """
+    if not _HAS_PIL:
+        return None
+    key = ("check", round(u, 2), color)
+    if key in _GLYPH_CACHE:
+        return _GLYPH_CACHE[key]
+    img = PILImage.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+    d = PILDraw.Draw(img)
+    cx = cy = size * scale / 2
+    p0 = (cx - 4.2 * scale, cy + 0.5 * scale)
+    p1 = (cx - 1.3 * scale, cy + 3.4 * scale)
+    p2 = (cx + 4.4 * scale, cy - 3.0 * scale)
+    if u <= 0.45:
+        t = u / 0.45
+        end = (p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t)
+        pts = [p0, end]
+    else:
+        t = (u - 0.45) / 0.55
+        end = (p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t)
+        pts = [p0, p1, end]
+    wdt = max(2, int(2.4 * scale))
+    rgb = _hex_rgb(color)
+    d.line(pts, fill=rgb + (255,), width=wdt, joint="curve")
+    # 圆头端点
+    for p in (pts[0], pts[-1]):
+        d.ellipse([p[0] - wdt / 2, p[1] - wdt / 2,
+                   p[0] + wdt / 2, p[1] + wdt / 2], fill=rgb + (255,))
+    img = img.resize((size, size), PILImage.LANCZOS)
+    photo = ImageTk.PhotoImage(img)
+    _GLYPH_CACHE[key] = photo
+    return photo
+
+
+def smooth_ring(frac, track, color, size=40, scale=4):
+    """抗锯齿进度环：轨道环 + 按 frac 画的进度弧。"""
+    if not _HAS_PIL:
+        return None
+    key = ("ring", round(frac, 3), track, color)
+    if key in _GLYPH_CACHE:
+        return _GLYPH_CACHE[key]
+    img = PILImage.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+    d = PILDraw.Draw(img)
+    c = size * scale / 2
+    r = 15 * scale
+    wdt = max(2, int(4 * scale))
+    tb = [c - r, c - r, c + r, c + r]
+    d.arc(tb, 0, 360, fill=_hex_rgb(track) + (255,), width=wdt)
+    if frac > 0:
+        # PIL 角度：0°=3 点钟、顺时针递增（90°=6 点钟）。要从 12 点钟（270°）
+        # 起顺时针扫 frac 圈——之前写反成了从 6 点钟逆时针。
+        bbox = [c - r + wdt / 2, c - r + wdt / 2, c + r - wdt / 2, c + r - wdt / 2]
+        d.arc(bbox, 270, 270 + 360 * frac, fill=_hex_rgb(color) + (255,), width=wdt)
+    if frac >= 0.999:
+        # 环里画勾（mint）
+        p0 = (c - 5 * scale, c)
+        p1 = (c - 1 * scale, c + 4 * scale)
+        p2 = (c + 6 * scale, c - 5 * scale)
+        d.line([p0, p1, p2], fill=_hex_rgb(color) + (255,),
+               width=max(2, int(2.4 * scale)), joint="curve")
+    img = img.resize((size, size), PILImage.LANCZOS)
+    photo = ImageTk.PhotoImage(img)
+    _GLYPH_CACHE[key] = photo
+    return photo
+
+
 class TaskHUD:
     def __init__(self):
         import tkinter as tk
@@ -367,10 +521,10 @@ class TaskHUD:
         self.moved = False
         self._drag = None
         self.pos = [0, 0]
-        self.size = (214, HEAD_H)
+        self.size = (CAPSULE_W, CAPSULE_H)
         self._rows = []          # [(row_top, tag_left)]
         self._row_items = []     # 每行的背景/删除 item id，供悬停时改色
-        self._list_top = HEAD_H + 4
+        self._list_top = HEAD_H + 6
         self.hover_row = -1
         self.hover_btn = None
         self._btn_items = {"min": [], "close": []}
@@ -399,25 +553,28 @@ class TaskHUD:
 
         self.family = self._pick_font(tkfont)
         avail = set(tkfont.families())
-        # 拉丁字符用 Segoe UI（更接近 SF Pro 的观感），中文仍用雅黑保证清晰
-        self.latin = "Segoe UI" if "Segoe UI" in avail else self.family
-        self.f_big = tkfont.Font(family=self.family, size=13)
-        self.f_num = tkfont.Font(family=self.latin, size=24, weight="bold")
+        # Windows 上采用 Segoe UI Variable 的屏显字体；中文正文继续用雅黑，
+        # 数字用 Display 字重形成清晰层级，平台名等工具信息用 Text。
+        self.latin = next((n for n in ("Segoe UI Variable Text", "Segoe UI") if n in avail), self.family)
+        self.display = "Segoe UI Variable Display" if "Segoe UI Variable Display" in avail else self.latin
+        self.f_big = tkfont.Font(family=self.family, size=12)
+        self.f_num = tkfont.Font(family=self.display, size=27, weight="bold")
+        self.f_cap = tkfont.Font(family=self.display, size=20, weight="bold")
         self.f_row = tkfont.Font(family=self.family, size=11)
         self.f_done = tkfont.Font(family=self.family, size=11)
         self.f_tiny = tkfont.Font(family=self.family, size=9)
-        self.f_tag = tkfont.Font(family=self.family, size=9)
-        self.f_plus = tkfont.Font(family=self.latin, size=14)
+        self.f_tag = tkfont.Font(family=self.latin, size=9)
+        self.f_plus = tkfont.Font(family=self.latin, size=16)
         self._lh = self.f_row.metrics("linespace") or 18
 
         self.cv = tk.Canvas(self.root, bg=KEY, highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
 
-        # 内联输入框（平时隐藏）
+        # 内联输入框（平时隐藏）。字号与任务行一致——编辑时不该有"字变小"的落差
         self.entry = tk.Entry(
-            self.root, bg="#252632", fg=C_TEXT, insertbackground=C_ADD,
-            relief="flat", font=(self.family, 10), bd=0,
-            highlightthickness=1, highlightbackground="#484A63",
+            self.root, bg=C_BG, fg=C_TEXT, insertbackground=C_ADD,
+            relief="flat", font=self.f_row, bd=0,
+            highlightthickness=1, highlightbackground=C_BORDER,
             highlightcolor=C_ADD,
         )
         self.entry.bind("<Return>", self.submit_entry)
@@ -530,17 +687,21 @@ class TaskHUD:
         try:
             hwnd = int(self.root.frame(), 16)
             u = ctypes.windll.user32
-            if u.IsWindowVisible(hwnd):
+            vis = u.IsWindowVisible(hwnd)
+            log_line(f"托盘切换: hwnd={hwnd} IsWindowVisible={vis}")
+            if vis:
                 u.ShowWindow(hwnd, 0)
                 self.user_hidden = True
+                log_line("托盘切换: 已隐藏窗口")
             else:
                 u.ShowWindow(hwnd, 5)
                 u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002)
                 self.root.attributes("-topmost", True)
                 self.user_hidden = False
                 self.ensure_visible()
-        except Exception:
-            pass
+                log_line("托盘切换: 已显示窗口")
+        except Exception as e:
+            log_line(f"托盘切换异常: {e}")
 
     def _assert_topmost(self):
         """把窗口重新压回 Z 序最顶：只动 Z 序，不抢焦点、不动位置。"""
@@ -606,7 +767,7 @@ class TaskHUD:
         for y in range(size):
             for x in range(size):
                 if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
-                    img.put("#1b2230", (x, y))
+                    img.put(C_BG, (x, y))
 
         def dot(px, py, color):
             if 0 <= px < size and 0 <= py < size:
@@ -623,8 +784,8 @@ class TaskHUD:
                         if abs(dx) + abs(dy) <= w + 1:
                             dot(x + dx, y + dy, color)
 
-        thick_line(10, 17, 14, 21, "#6cb4ff", 2)
-        thick_line(14, 21, 22, 11, "#6cb4ff", 2)
+        thick_line(10, 17, 14, 21, C_ADD, 2)
+        thick_line(14, 21, 22, 11, C_ADD, 2)
         return img
 
     def _pick_font(self, tkfont):
@@ -638,8 +799,8 @@ class TaskHUD:
 
     def build_menus(self):
         tk = self.tk
-        self.menu = tk.Menu(self.root, tearoff=0, bg="#151a23", fg=C_TEXT, bd=0,
-                            activebackground="#243040", activeforeground=C_TEXT,
+        self.menu = tk.Menu(self.root, tearoff=0, bg=C_BG, fg=C_TEXT, bd=0,
+                            activebackground=C_SURFACE, activeforeground=C_TEXT,
                             font=(self.family, 9))
         self.menu.add_command(label="添加任务", command=self.open_entry)
         self.menu.add_command(label="显示 / 隐藏", command=self.toggle_visible)
@@ -647,8 +808,8 @@ class TaskHUD:
         self.menu.add_command(label="重置到右上角", command=self.reset_pos)
         self.menu.add_separator()
 
-        amenu = tk.Menu(self.menu, tearoff=0, bg="#151a23", fg=C_TEXT, bd=0,
-                        activebackground="#243040", activeforeground=C_TEXT,
+        amenu = tk.Menu(self.menu, tearoff=0, bg=C_BG, fg=C_TEXT, bd=0,
+                        activebackground=C_SURFACE, activeforeground=C_TEXT,
                         font=(self.family, 9))
         for label, val in ALPHA_CHOICES:
             amenu.add_command(label=label, command=lambda v=val: self.set_alpha(v))
@@ -659,8 +820,8 @@ class TaskHUD:
         self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.root.destroy)
 
-        self.plat_menu = tk.Menu(self.root, tearoff=0, bg="#151a23", fg=C_TEXT, bd=0,
-                                 activebackground="#243040", activeforeground=C_TEXT,
+        self.plat_menu = tk.Menu(self.root, tearoff=0, bg=C_BG, fg=C_TEXT, bd=0,
+                                 activebackground=C_SURFACE, activeforeground=C_TEXT,
                                  font=(self.family, 9))
         self.plat_target = -1
 
@@ -783,7 +944,7 @@ class TaskHUD:
                     y = self._rows[arg][0]
                     cy = y + self._rows[arg][3] // 2
                     rr = 9 * 0.86
-                    self.cv.coords(cid, 25 - rr, cy - rr, 25 + rr, cy + rr)
+                    self.cv.coords(cid, CHECK_X - rr, cy - rr, CHECK_X + rr, cy + rr)
                     self._pressed_circle = (cid, arg)
         except Exception:
             pass
@@ -831,7 +992,7 @@ class TaskHUD:
             if idx < len(self._rows):
                 y = self._rows[idx][0]
                 cy = y + self._rows[idx][3] // 2
-                self.cv.coords(cid, 25 - 9, cy - 9, 25 + 9, cy + 9)
+                self.cv.coords(cid, CHECK_X - 9, cy - 9, CHECK_X + 9, cy + 9)
         except Exception:
             pass
 
@@ -840,14 +1001,20 @@ class TaskHUD:
             self._restore_pressed()
             self.save()
             return
+        # 编辑中点击别处：先收起编辑框（取消，不保存），再处理本次点击。
+        # 点的是另一行任务 → 收起后走下面 row 分支，切换编辑到那一行。
+        if self.editing_index is not None:
+            k0, a0 = self.hit_test(e.x, e.y)
+            if not (k0 == "row" and a0 == self.editing_index):
+                self.close_entry(quiet=True)
         kind, arg = self.hit_test(e.x, e.y)
         if kind == "close":
             self.quit_app()
         elif kind == "min":
             self.toggle_expand()
         elif kind == "head":
-            if not self.expanded:
-                self.toggle_expand()
+            # 展开态点顶栏直接收成胶囊；收起态点胶囊恢复。拖动由 moved 分支拦截。
+            self.toggle_expand()
         elif kind == "check":
             self.toggle_done(arg)
         elif kind == "del":
@@ -855,6 +1022,9 @@ class TaskHUD:
         elif kind == "tag":
             self._restore_pressed()
             self.show_plat_menu(arg, e.x_root, e.y_root)
+        elif kind == "row":
+            # 单击任务正文直接进编辑，光标落在点击处（拖动不算，见上面 moved 分支）
+            self.open_edit(arg, click_x=e.x)
         elif kind == "add":
             self.open_entry()
 
@@ -862,9 +1032,8 @@ class TaskHUD:
         """只有点右上角 × 才走到这里。退出前落盘并留痕。"""
         self.save()
         log_line("用户点击关闭按钮 → 正常退出")
-        # 让托盘线程删掉图标再退出，否则会留个死图标在托盘里。
-        # 现在窗口过程是系统 DefWindowProc，不会再替我们 PostQuitMessage，
-        # 所以直接删图标 + 给线程发 WM_QUIT。
+        # 退出时直接删图标，再给托盘线程发 WM_QUIT，避免留下死图标。
+        # 点击回调由托盘窗口过程接收入队，不在退出流程里碰 Tk。
         try:
             if _tray_nid is not None:
                 ctypes.windll.shell32.Shell_NotifyIconW(
@@ -884,7 +1053,7 @@ class TaskHUD:
         if kind == "row":
             self.open_edit(arg)
 
-    def open_edit(self, idx):
+    def open_edit(self, idx, click_x=None):
         order = self.sorted_tasks()
         if idx >= len(order):
             return
@@ -894,7 +1063,24 @@ class TaskHUD:
         self.entry.delete(0, "end")
         self.entry.insert(0, order[idx].get("text", ""))
         self.entry.focus_force()
-        self.entry.icursor("end")
+        if click_x is not None:
+            # 光标落在点击处：按 x 坐标二分折算字符下标
+            try:
+                text = order[idx].get("text", "")
+                font = self.f_row
+                rel = click_x - TEXT_X
+                lo, hi = 0, len(text)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if font.measure(text[:mid]) <= rel:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                self.entry.icursor(lo)
+            except Exception:
+                self.entry.icursor("end")
+        else:
+            self.entry.icursor("end")
 
     def on_right(self, e):
         kind, arg = self.hit_test(e.x, e.y)
@@ -916,12 +1102,12 @@ class TaskHUD:
 
     def btn_at(self, x, y):
         """顶栏右侧两个按钮的命中区。"""
-        if not self.expanded or y > 48:
+        if not self.expanded or y > 40:
             return None
         W = self.size[0]
-        if x >= W - 31:
+        if x >= W - 40:
             return "close"
-        if x >= W - 55:
+        if x >= W - 76:
             return "min"
         return None
 
@@ -930,7 +1116,7 @@ class TaskHUD:
         if self.hover_btn == "min":
             col["min"] = C_TEXT
         elif self.hover_btn == "close":
-            col["close"] = "#e06c75"
+            col["close"] = C_DEL_HOT
         for k, ids in self._btn_items.items():
             for i in ids:
                 try:
@@ -939,7 +1125,14 @@ class TaskHUD:
                     pass
 
     def on_motion(self, e):
-        """悬停在按钮上换色；悬停在某一行就点亮那行。只改颜色，不重绘整窗。"""
+        """悬停反馈与指针共同表达可操作性；只改已有图元，不重绘整窗。"""
+        kind, _arg = self.hit_test(e.x, e.y)
+        cursor = ("hand2" if kind in ("head", "min", "close", "check", "del", "tag", "add")
+                  else "ibeam" if kind == "row" else "arrow")
+        try:
+            self.cv.configure(cursor=cursor)
+        except Exception:
+            pass
         if self.expanded:
             btn = self.btn_at(e.x, e.y)
             if btn != self.hover_btn:
@@ -956,15 +1149,19 @@ class TaskHUD:
             try:
                 self.cv.itemconfig(it["bg"], fill=C_BG_HOVER if active else "")
                 if it["del"]:
-                    self.cv.itemconfig(it["del"], fill="#aeaeb2" if active else C_DEL)
+                    self.cv.itemconfig(it["del"], fill=C_TEXT if active else C_DEL)
                 if it.get("circle"):
                     # 原版 hover 时描边变强调色
                     self.cv.itemconfig(it["circle"],
-                                       outline=C_ADD if active else "#484A63")
+                                        outline=C_ADD if active else C_BORDER)
             except Exception:
                 pass
 
     def on_motion_reset(self):
+        try:
+            self.cv.configure(cursor="arrow")
+        except Exception:
+            pass
         self.hover_btn = None
         if self.expanded:
             self.recolor_buttons()
@@ -976,7 +1173,7 @@ class TaskHUD:
                     if it["del"]:
                         self.cv.itemconfig(it["del"], fill=C_DEL)
                     if it.get("circle"):
-                        self.cv.itemconfig(it["circle"], outline="#484A63")
+                        self.                        cv.itemconfig(it["circle"], outline=C_FAINT)
                 except Exception:
                     pass
 
@@ -989,13 +1186,13 @@ class TaskHUD:
         if btn == "min":
             return ("min", None)
         if y < HEAD_H:
-            return ("head", None)          # 顶栏空白，不做任何事
+            return ("head", None)          # 点击收起为胶囊；拖动仍可移动窗口
         idx = self.row_at(y)
         if idx < 0:
             return ("add", None)
-        if x <= 34:
+        if x <= 42:
             return ("check", idx)
-        if x >= self.size[0] - 28:
+        if x >= self.size[0] - 34:
             return ("del", idx)
         if x >= self._rows[idx][1] - 4:
             return ("tag", idx)
@@ -1038,11 +1235,36 @@ class TaskHUD:
         p0 = (cx - 4.2, cy + 0.5)
         p1 = (cx - 1.3, cy + 3.4)
         p2 = (cx + 4.4, cy - 3.0)
-        check = cv.create_line(p0[0], p0[1], p0[0], p0[1],
-                               fill="#ffffff", width=2.2,
-                               capstyle="round", joinstyle="round")
-        strike = cv.create_line(63, cy, 63, cy,
-                                fill=C_DONE, width=2, capstyle="round")
+        check_ids = []
+        strike_ids = []
+
+        def draw_check(u):
+            """勾按 u∈[0,1] 画到哪：u≤0.45 第一笔，之后接第二笔。"""
+            for i in check_ids:
+                cv.delete(i)
+            del check_ids[:]
+            img = smooth_check(u, "#ffffff")
+            if img is not None:
+                check_ids.append(cv.create_image(cx, cy, image=img))
+            elif u > 0:
+                if u <= 0.45:
+                    t = u / 0.45
+                    end = (p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t)
+                    pts = [p0, end]
+                else:
+                    t = (u - 0.45) / 0.55
+                    end = (p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t)
+                    pts = [p0, p1, end]
+                check_ids.extend(stamp_path(cv, densify(pts), "#ffffff", r=2.4))
+
+        def draw_strike(t):
+            for i in strike_ids:
+                cv.delete(i)
+            del strike_ids[:]
+            if text_w > 2 and t > 0:
+                strike_ids.extend(stamp_path(
+                    cv, densify([(TEXT_X, cy), (TEXT_X + text_w * t, cy)]),
+                    C_DONE, r=1.6))
 
         frames = []
 
@@ -1055,26 +1277,20 @@ class TaskHUD:
             frames.append(lambda: None)
 
         # 2) 勾第一笔 p0→p1
-        for t in (0.35, 0.72, 1.0):
-            x = p0[0] + (p1[0] - p0[0]) * t
-            y = p0[1] + (p1[1] - p0[1]) * t
-            frames.append(lambda x=x, y=y: cv.coords(check, p0[0], p0[1], x, y))
+        for u in (0.157, 0.324, 0.45):
+            frames.append(lambda u=u: draw_check(u))
 
         # 3) 勾第二笔 p1→p2
-        for t in (0.45, 0.80, 1.0):
-            x = p1[0] + (p2[0] - p1[0]) * t
-            y = p1[1] + (p2[1] - p1[1]) * t
-            frames.append(lambda x=x, y=y: cv.coords(check, p0[0], p0[1], x, y))
+        for u in (0.697, 0.89, 1.0):
+            frames.append(lambda u=u: draw_check(u))
 
         # 原版删除线 .18s delay —— 等勾画完再扫
         for _ in range(6):
             frames.append(lambda: None)
 
         # 4) 删除线从左扫到右
-        if text_w > 2:
-            for t in (0.30, 0.60, 0.85, 1.0):
-                frames.append(lambda t=t: cv.coords(strike, 63, cy,
-                                                    63 + text_w * t, cy))
+        for t in (0.30, 0.60, 0.85, 1.0):
+            frames.append(lambda t=t: draw_strike(t))
 
         def run(i):
             try:
@@ -1101,9 +1317,14 @@ class TaskHUD:
                     tid = it.get("text_item")
                     if tid:
                         cv.itemconfig(tid, font=self.f_done)
-                    cv.create_line(cx - 4.2, cy + 0.5, cx - 1.3, cy + 3.4, cx + 4.4, cy - 3.0,
-                                   fill="#ffffff", width=2.2,
-                                   capstyle="round", joinstyle="round")
+                    chk = smooth_check(1.0, "#ffffff")
+                    if chk is not None:
+                        cv.create_image(cx, cy, image=chk)
+                    else:
+                        stamp_path(cv, densify([(cx - 4.2, cy + 0.5),
+                                                (cx - 1.3, cy + 3.4),
+                                                (cx + 4.4, cy - 3.0)]),
+                                    "#ffffff", r=2.4)
                 except Exception:
                     pass
                 self.anim_row = None
@@ -1171,8 +1392,9 @@ class TaskHUD:
             self.entry.place_forget()
         except Exception:
             pass
-        if not quiet:
-            self.render()
+        # 收起时必须重绘：编辑行在画布上让位给了输入框，不重绘那行文字就没了。
+        # （quiet 只表示调用方不再重复触发重绘，但这里重绘本身不能省）
+        self.render()
 
     def submit_entry(self, _e=None):
         text = strip_number(self.entry.get())
@@ -1230,43 +1452,40 @@ class TaskHUD:
         cv = self.cv
         order = self.sorted_tasks()
         rows = order[:MAX_ROWS]
-        n = len(rows) if self.expanded else 0
         more = len(order) > MAX_ROWS
         pending = self.pending_count()
         total = len(self.tasks)
+        done_n = total - pending
 
-        W = 356 if self.expanded else 226
+        W = PANEL_W if self.expanded else CAPSULE_W
         lh = self._lh
 
-        # 先把每行的文字排好、量出高度（支持两行），再算总高
+        # 先量出每行真实高度，再推导面板高度；平台标记包含色点和左右留白。
         layout = []
         list_total = 0
         if self.expanded and rows:
-            yy = HEAD_H + 4
+            yy = HEAD_H + 6
             for t in rows:
                 key0 = t.get("platform", "none")
                 if key0 != "none":
-                    tl = (W - 32) - self.f_tag.measure(PLAT_MAP[key0][0]) - 15
+                    tl = (W - 38) - self.f_tag.measure(PLAT_MAP[key0][0]) - 32
                 else:
-                    tl = W - 32
-                rm = tl - 64 - 10
+                    tl = W - 34
+                rm = tl - TEXT_X - 12
                 f0 = self.f_done if t.get("done") else self.f_row
                 disp, nl = self._wrap_text(t.get("text", ""), f0, rm, 2)
                 hh = ROW_H if nl == 1 else ROW_H + lh * (nl - 1)
                 layout.append({"y": yy, "h": hh, "disp": disp, "nl": nl,
                                "tag_left": tl, "room": rm})
                 yy += hh
-            list_total = yy - (HEAD_H + 4)
+            list_total = yy - (HEAD_H + 6)
 
         if not self.expanded:
-            body = 0
-        elif total == 0:
-            body = 100 + ADD_H + 10
+            H = CAPSULE_H
         else:
-            body = 4 + list_total + ADD_H + (22 if more else 0) + 8
-        H = HEAD_H + body
-        if self.editing:
-            H += ADD_H
+            body = (100 + ADD_H + 10 if total == 0 else
+                    6 + list_total + ADD_H + (22 if more else 0) + 10)
+            H = HEAD_H + body + (ADD_H if self.editing else 0)
 
         self.size = (W, H)
         self.root.geometry(f"{W}x{H}+{self.pos[0]}+{self.pos[1]}")
@@ -1279,91 +1498,118 @@ class TaskHUD:
         self.hover_row = -1
         self.hover_btn = None
 
-        # 底板：014 原版是 28px 圆角的大卡片，这里按同比例给到 24
-        round_rect(cv, 1, 1, W - 1, H - 1, 24, fill=C_BG, outline=C_BORDER, width=1)
-        cv.create_line(24, 2, W - 24, 2, fill=C_HILITE)
+        # 展开态是卡片，收起态变成真正的半高圆角胶囊。
+        radius = 22 if self.expanded else H // 2
+        round_rect(cv, 1, 1, W - 1, H - 1, radius,
+                   fill=C_BG, outline=C_BORDER, width=1)
 
-        # ---------------- 顶栏 ----------------
-        if total == 0:
-            cv.create_text(22, 32, anchor="w", text="还没有任务", fill=C_SUB, font=self.f_big)
-        elif pending == 0:
-            # 全清时别写「0 项待完成」，那太丧了
-            cv.create_text(22, 32, anchor="w", text="全部完成", fill=C_MINT, font=self.f_big)
-            cv.create_text(22 + self.f_big.measure("全部完成") + 8, 34, anchor="w",
-                           text=f"共 {total} 项", fill=C_SUB, font=self.f_big)
+        # ---------------- 顶栏 / 胶囊 ----------------
+        if self.expanded:
+            cv.create_oval(20, 17, 26, 23, fill=C_ADD, outline="")
+            cv.create_text(34, 20, anchor="w", text="当前任务",
+                           fill=C_SUB, font=self.f_tiny)
+            num_font, num_y, label_y = self.f_num, 47, 50
         else:
-            num = str(pending)
-            cv.create_text(22, 32, anchor="w", text=num, fill=C_TEXT, font=self.f_num)
-            cv.create_text(22 + self.f_num.measure(num) + 8, 34, anchor="w",
-                           text="项待完成", fill=C_SUB, font=self.f_big)
+            num_font, num_y, label_y = self.f_cap, CAPSULE_H // 2, CAPSULE_H // 2 + 1
 
-        # 右上进度环 —— 014 的招牌元素：环里带 "2/3"，全做完换成勾
+        num = str(pending)
+        num_item = cv.create_text(22, num_y, anchor="w", text=num,
+                                  fill=C_TEXT, font=num_font)
+        label_item = cv.create_text(22 + num_font.measure(num) + 12, label_y, anchor="w",
+                                    text="项待完成", fill=C_SUB, font=self.f_big)
+        if not self.expanded:
+            # 按实际墨迹边界对齐视觉中心，而不是依赖不同字体的理论行高。
+            for item in (num_item, label_item):
+                bb = cv.bbox(item)
+                if bb:
+                    cv.move(item, 0, round(CAPSULE_H / 2 - (bb[1] + bb[3]) / 2))
+
+        # 同一个进度环贯穿卡片与胶囊，完成前使用 X 蓝，全部完成转为绿色。
         if total:
-            done_count = total - pending
-            frac = done_count / total
-            rc, ry, rr = W - 76, 32, 15
-            cv.create_oval(rc - rr, ry - rr, rc + rr, ry + rr,
-                           outline=C_TRACK, width=4)
-            if frac > 0:
-                cv.create_arc(rc - rr, ry - rr, rc + rr, ry + rr,
-                              start=90, extent=-359.9 * frac, style="arc",
-                              outline=C_MINT if frac >= 0.999 else C_ADD, width=4)
-            if frac >= 0.999:
-                cv.create_line(rc - 5, ry, rc - 1, ry + 4, rc + 6, ry - 5,
-                               fill=C_MINT, width=2.4,
-                               capstyle="round", joinstyle="round")
+            frac = done_n / total
+            rc = W - (44 if self.expanded else 48)
+            ry = 48 if self.expanded else CAPSULE_H // 2
+            rr = 15
+            ring_img = smooth_ring(frac, C_TRACK, C_MINT if frac >= 0.999 else C_ADD)
+            if ring_img is not None:
+                cv.create_image(rc, ry, image=ring_img)
             else:
-                cv.create_text(rc, ry, text=f"{done_count}/{total}",
-                               fill=C_SUB, font=self.f_tag)
+                cv.create_oval(rc - rr, ry - rr, rc + rr, ry + rr,
+                               outline=C_TRACK, width=4)
+                if frac > 0:
+                    steps = max(10, int(360 * frac / 3))
+                    ring_pts = []
+                    for k in range(steps + 1):
+                        a = math.radians(90 - 360 * frac * k / steps)
+                        ring_pts.append((rc + (rr - 2) * math.cos(a),
+                                         ry - (rr - 2) * math.sin(a)))
+                    stamp_path(cv, ring_pts,
+                               C_MINT if frac >= 0.999 else C_ADD, r=2.2)
+            if frac < 0.999:
+                ring_text = cv.create_text(rc, ry, text=f"{done_n}/{total}",
+                                           fill=C_SUB, font=self.f_tag)
+                bb = cv.bbox(ring_text)
+                if bb:
+                    cv.move(ring_text, 0, round(ry - (bb[1] + bb[3]) / 2))
 
         if self.expanded:
-            self._btn_items = {"min": [], "close": []}
-            self._btn_items["min"].append(
-                cv.create_line(W - 48, 32, W - 39, 32, fill=C_FAINT,
-                               width=1.5, capstyle="round"))
-            self._btn_items["close"] += [
-                cv.create_line(W - 26, 28, W - 17, 37, fill=C_FAINT,
+            # 顶栏整体都可点击；右侧下箭头只是“可收起”的视觉提示。
+            self._btn_items["min"] += [
+                cv.create_line(W - 65, 17, W - 60, 22, fill=C_FAINT,
                                width=1.5, capstyle="round"),
-                cv.create_line(W - 17, 28, W - 26, 37, fill=C_FAINT,
+                cv.create_line(W - 60, 22, W - 55, 17, fill=C_FAINT,
+                               width=1.5, capstyle="round"),
+            ]
+            self._btn_items["close"] += [
+                cv.create_line(W - 26, 16, W - 18, 24, fill=C_FAINT,
+                               width=1.5, capstyle="round"),
+                cv.create_line(W - 18, 16, W - 26, 24, fill=C_FAINT,
                                width=1.5, capstyle="round"),
             ]
         else:
-            ax = W - 18
-            cv.create_polygon(ax - 5, 36, ax + 5, 36, ax, 29, fill=C_SUB, outline="")
+            ax, ay = W - 20, CAPSULE_H // 2 + 1
+            cv.create_line(ax - 5, ay + 2, ax, ay - 3,
+                           fill=C_FAINT, width=1.4, capstyle="round")
+            cv.create_line(ax, ay - 3, ax + 5, ay + 2,
+                           fill=C_FAINT, width=1.4, capstyle="round")
 
-        done_n = total - pending
-        if self.toast:
-            sub = self.toast
-        elif total and pending == 0:
-            sub = "清空了，加点新的事吧"      # 014 在全部完成时也会换一句文案
-        elif done_n:
-            sub = f"已完成 {done_n} 项"
-        elif total == 0:
-            sub = ""
-        else:
-            sub = "点圆圈打勾 · 点平台名换标记"
-        if sub:
-            cv.create_text(22, 57, anchor="w", text=sub, fill=C_FAINT, font=self.f_tiny)
+        if self.expanded:
+            if self.toast:
+                sub, sub_color = self.toast, C_ADD
+            elif total == 0:
+                sub, sub_color = "添加第一项任务", C_FAINT
+            elif pending == 0:
+                sub, sub_color = f"全部 {total} 项已完成", C_MINT
+            elif done_n:
+                sub, sub_color = f"已完成 {done_n} 项", C_FAINT
+            else:
+                sub, sub_color = "点击顶栏收起", C_FAINT
+            cv.create_text(22, 73, anchor="w", text=sub,
+                           fill=sub_color, font=self.f_tiny)
 
         if not self.expanded:
-            self.close_entry(quiet=True)
+            # 绘制函数里只清理编辑状态，不能反向调用会 render() 的 close_entry()。
+            self.editing = False
+            self.editing_index = None
+            self.entry.place_forget()
             return
+
 
         # ---------------- 空状态 ----------------
         if total == 0:
             cy0 = HEAD_H + 32
             cv.create_oval(W / 2 - 15, cy0 - 15, W / 2 + 15, cy0 + 15,
-                           outline="#484A63", width=1, dash=(2, 3))
+                           outline=C_BORDER, width=1, dash=(2, 3))
             cv.create_text(W / 2, cy0, text="+", fill=C_ADD, font=self.f_plus)
             cv.create_text(W / 2, cy0 + 31, text="记下正在做的事", fill=C_SUB, font=self.f_row)
-            cv.create_text(W / 2, cy0 + 49, text="Ctrl+Alt+H 可随时收起", fill=C_FAINT, font=self.f_tiny)
+            cv.create_text(W / 2, cy0 + 49, text="Ctrl+Alt+H 收起 / 展开", fill=C_FAINT, font=self.f_tiny)
             add_y = HEAD_H + 100
         else:
-            cv.create_line(16, HEAD_H, W - 16, HEAD_H, fill=C_TRACK)
-            add_y = HEAD_H + 4 + list_total
+            cv.create_line(18, HEAD_H, W - 18, HEAD_H, fill=C_BORDER)
+            add_y = HEAD_H + 6 + list_total
 
         # ---------------- 任务行 ----------------
-        list_top = HEAD_H + 4
+        list_top = HEAD_H + 6
         self._list_top = list_top
 
         for i, t in enumerate(rows):
@@ -1376,22 +1622,26 @@ class TaskHUD:
             is_done = bool(t.get("done"))
             key = t.get("platform", "none")
 
-            # 悬停底（默认透明，鼠标进入时由 on_motion 染色）
-            bg = cv.create_rectangle(10, y + 3, W - 10, y + h - 3,
-                                     fill="", outline="")
+            # 圆角悬停底只负责反馈，平时完全隐去，保持任务列表干净。
+            bg = round_rect(cv, 10, y + 3, W - 10, y + h - 3, 10,
+                            fill="", outline="")
             self._row_items.append({"bg": bg, "del": None, "circle": None})
 
             # 勾选圈
-            cx, r = 25, 9
+            cx, r = CHECK_X, 9
             animating = is_done and (i == self.anim_row) and nl == 1
             if is_done:
-                fill_col = PLAT_MAP[key][1] if key != "none" else C_INK_FILL
                 circle_id = cv.create_oval(cx - r, cy - r, cx + r, cy + r,
-                                           fill=fill_col, outline="")
+                                           fill=C_INK_FILL, outline="")
                 if not animating:
-                    cv.create_line(cx - 4.2, cy + 0.5, cx - 1.3, cy + 3.4, cx + 4.4, cy - 3.0,
-                                   fill="#ffffff", width=2.2,
-                                   capstyle="round", joinstyle="round")
+                    chk = smooth_check(1.0, "#ffffff")
+                    if chk is not None:
+                        cv.create_image(cx, cy, image=chk)
+                    else:
+                        stamp_path(cv, densify([(cx - 4.2, cy + 0.5),
+                                               (cx - 1.3, cy + 3.4),
+                                               (cx + 4.4, cy - 3.0)]),
+                                   "#ffffff", r=2.4)
                 else:
                     # 勾和删除线交给 play_check_anim 逐帧补上
                     self._anim_items = {
@@ -1400,33 +1650,35 @@ class TaskHUD:
                     }
             else:
                 circle_id = cv.create_oval(cx - r, cy - r, cx + r, cy + r,
-                                           outline="#484A63", width=1.2, fill="")
+                                           outline=C_FAINT, width=1.2, fill="")
                 self._row_items[-1]["circle"] = circle_id
 
-            # 平台胶囊
+            # 平台用“小色点 + 中性底”表达，品牌可辨认但不抢正文的视觉层级。
             if key != "none":
-                name, fg, bgc = PLAT_MAP[key]
-                px1, px2 = tag_left, W - 32
-                round_rect(cv, px1, cy - 9, px2, cy + 9, 9,
-                           fill=_darken(bgc, 0.62) if is_done else bgc, outline="")
-                cv.create_text((px1 + px2) / 2, cy, text=name,
-                               fill=_darken(fg, 0.45) if is_done else fg,
-                               font=self.f_tag)
+                name, fg, _bgc = PLAT_MAP[key]
+                px1, px2 = tag_left, W - 38
+                round_rect(cv, px1, cy - 10, px2, cy + 10, 10,
+                           fill=C_SURFACE, outline="")
+                dot = _darken(fg, 0.45) if is_done else fg
+                cv.create_oval(px1 + 7, cy - 3, px1 + 13, cy + 3,
+                               fill=dot, outline="")
+                cv.create_text(px1 + 20, cy, anchor="w", text=name,
+                               fill=C_DONE if is_done else C_SUB, font=self.f_tag)
 
-            # 序号：界面自动生成，删掉一条后面的会自己往前补，不会断号
-            cv.create_text(51, cy, anchor="e", text=str(i + 1),
+            # 自动序号按当前排序生成；完成沉底或删除后，后续编号自动补齐。
+            cv.create_text(NUMBER_X, cy, anchor="e", text=str(i + 1),
                            fill=C_FAINT, font=self.f_tiny)
 
             # 任务文字：单行居中，两行则整块垂直居中
             font = self.f_done if (is_done and not animating) else self.f_row
             if self.editing_index != i:          # 正在改的那行让位给输入框
                 if nl == 1:
-                    tid = cv.create_text(64, cy, anchor="w", text=disp,
+                    tid = cv.create_text(TEXT_X, cy, anchor="w", text=disp,
                                          fill=C_DONE if is_done else C_TEXT,
                                          font=font)
                 else:
                     ttop = cy - (lh * nl) // 2
-                    tid = cv.create_text(64, ttop, anchor="nw", text=disp,
+                    tid = cv.create_text(TEXT_X, ttop, anchor="nw", text=disp,
                                          justify="left",
                                          fill=C_DONE if is_done else C_TEXT,
                                          font=font)
@@ -1437,34 +1689,34 @@ class TaskHUD:
                     if nl == 1:
                         tw = font.measure(disp)
                         if tw > 0:
-                            cv.create_line(64, cy + 1, 64 + tw, cy + 1,
-                                           fill=C_DONE, width=2, capstyle="round")
+                            cv.create_line(TEXT_X, cy + 1, TEXT_X + tw, cy + 1,
+                                           fill=C_SUB, width=1.5, capstyle="round")
                     else:
                         ttop2 = cy - (lh * nl) // 2
                         for k, seg in enumerate(disp.split("\n")):
                             tw = font.measure(seg)
                             if tw > 0:
                                 lyy = ttop2 + lh * k + lh // 2 + 1
-                                cv.create_line(64, lyy, 64 + tw, lyy,
-                                               fill=C_DONE, width=2, capstyle="round")
+                                cv.create_line(TEXT_X, lyy, TEXT_X + tw, lyy,
+                                               fill=C_SUB, width=1.5, capstyle="round")
 
             # 删除（平时很淡，悬停才亮）
-            did = cv.create_text(W - 17, cy, text="×", fill=C_DEL, font=self.f_row)
+            did = cv.create_text(W - 19, cy, text="×", fill=C_DEL, font=self.f_row)
             self._row_items[-1]["del"] = did
 
             # 行间 inset 细线
             if i < len(rows) - 1:
-                cv.create_line(64, y + h - 1, W - 16, y + h - 1, fill=C_TRACK)
+                cv.create_line(TEXT_X, y + h - 1, W - 18, y + h - 1, fill=C_TRACK)
 
             self._rows.append((y, tag_left, room, h))
 
         # ---------------- 添加行 ----------------
-        cv.create_line(16, add_y, W - 16, add_y, fill=C_TRACK)
+        cv.create_line(18, add_y, W - 18, add_y, fill=C_BORDER)
         if not self.editing:
             bcy = add_y + ADD_H // 2
-            cv.create_text(25, bcy, text="+", fill=C_ADD, font=self.f_plus)
-            cv.create_text(42, bcy, anchor="w", text="添加任务",
-                           fill=C_ADD, font=self.f_tiny)
+            cv.create_text(26, bcy, text="+", fill=C_ADD, font=self.f_plus)
+            cv.create_text(48, bcy, anchor="w", text="添加任务",
+                           fill=C_ADD, font=self.f_big)
 
         if more:
             cv.create_text(W / 2, add_y + ADD_H + 8,
@@ -1476,7 +1728,7 @@ class TaskHUD:
             i = self.editing_index
             ry, _tl, rroom, rh = self._rows[i]
             rcy = ry + rh // 2
-            self.entry.place(x=62, y=rcy - 14, width=max(rroom + 6, 80), height=28)
+            self.entry.place(x=TEXT_X - 2, y=rcy - 14, width=max(rroom + 8, 80), height=28)
             self.entry.lift()
         elif self.editing:
             ey = add_y + 4
@@ -1535,6 +1787,14 @@ class TaskHUD:
                 tail = tail[:-1]
             kept[-1] = (tail or "") + "…"
             lines = kept
+        # 纯中文两行排版避免“孤字成行”：末行过短时从上一行均衡移字。
+        if len(lines) == 2 and not re.search(r"[A-Za-z0-9]", text):
+            first, last = lines
+            while (first and font.measure(last) < font.measure(first) * 0.55
+                   and first[-1] not in self.NO_LINE_START):
+                last = first[-1] + last
+                first = first[:-1]
+            lines = [first, last]
         return "\n".join(lines), len(lines)
 
     def _clip(self, text, font, max_px):
