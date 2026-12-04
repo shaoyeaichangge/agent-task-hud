@@ -32,14 +32,14 @@ try:
 except Exception:
     _HAS_PIL = False
 
-_GLYPH_CACHE = {}   # (kind, key) -> ImageTk.PhotoImage，防 GC
+_GLYPH_CACHE = {}   # (kind, key...) -> ImageTk.PhotoImage，防 GC；含平台图标
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONF_PATH = os.path.join(APP_DIR, "hud_config.json")
 
 # ---------------------------------------------------------------- 外观 ----
 # X 风格：纯黑面板、清晰白字、中性灰层级与单一蓝色操作强调。
-# 平台识别只保留品牌色小点；大面积彩色胶囊会抢走任务正文的注意力。
+# 平台识别使用小型品牌图标；大面积彩色胶囊会抢走任务正文的注意力。
 
 C_BG      = "#000000"
 C_BG_HOVER= "#0F1419"
@@ -77,22 +77,43 @@ CAPSULE_H = 64
 CHECK_X = 26
 NUMBER_X = 48
 TEXT_X = 62
+TAG_W = 30
+TAG_H = 30
 
 # 全局展开/收起热键。Ctrl+Alt+L 在这台机器上被别的程序占了，实测 H 空闲。
 HOTKEY_VK = 0x48
 HOTKEY_LABEL = "Ctrl+Alt+H"
 
-# 平台清单：key, 显示名, 前景色, 胶囊底色（CodexBar 各 provider 品牌色）
+# 平台清单：key, 显示名, 品牌色（降级显示用）, 备用底色
 PLATFORMS = [
-    ("claude",    "Claude",    "#D97757", "#3A2A22"),
     ("codex",     "Codex",     "#736BD4", "#2A2540"),
-    ("cursor",    "Cursor",    "#F54E00", "#3A2418"),
     ("workbuddy", "WorkBuddy", "#4E6EF2", "#1C2440"),
-    ("gemini",    "Gemini",    "#4285F4", "#1C2A44"),
+    ("deepseek_harness", "DeepSeek Harness", "#4D6BFE", "#20264A"),
+    ("doubao",    "豆包",      "#8B5CF6", "#2B2140"),
     ("other",     "其他",      "#B8B5AC", "#2A2826"),
     ("none",      "未标记",    "#6E6B66", "#232120"),
 ]
 PLAT_MAP = {k: (name, fg, bg) for k, name, fg, bg in PLATFORMS}
+PLATFORM_ICON_FILES = {
+    "codex": "codex.png",
+    "workbuddy": "workbuddy.png",
+    "deepseek_harness": "deepseek_harness.png",
+    "doubao": "doubao.png",
+    "other": "other.png",
+    "none": "none.png",
+}
+# 图标文件缺失或没有 Pillow 时仍保持紧凑，不回退成长文字标签。
+PLATFORM_FALLBACK = {
+    "codex": "C", "workbuddy": "W", "deepseek_harness": "DS",
+    "doubao": "豆", "other": "•••", "none": "+",
+}
+PLATFORM_MIGRATIONS = {
+    "claude": "none",
+    "cursor": "none",
+    "gemini": "none",
+    "ds": "deepseek_harness",
+    "harness": "deepseek_harness",
+}
 
 
 # ---------------------------------------------------------------- 存储 ----
@@ -507,6 +528,29 @@ def smooth_ring(frac, track, color, size=40, scale=4):
     return photo
 
 
+def platform_icon(key, size=20, dim=False):
+    """加载本地平台图标并缓存 Tk 图片；完成态只降低不透明度，不改变品牌色。"""
+    if not _HAS_PIL:
+        return None
+    filename = PLATFORM_ICON_FILES.get(key)
+    if not filename:
+        return None
+    cache_key = ("platform", key, int(size), bool(dim))
+    if cache_key in _GLYPH_CACHE:
+        return _GLYPH_CACHE[cache_key]
+    path = os.path.join(APP_DIR, "icons", filename)
+    try:
+        img = PILImage.open(path).convert("RGBA")
+        img = img.resize((int(size), int(size)), PILImage.LANCZOS)
+        if dim:
+            img.putalpha(img.getchannel("A").point(lambda a: int(a * 0.45)))
+        photo = ImageTk.PhotoImage(img)
+    except Exception:
+        return None
+    _GLYPH_CACHE[cache_key] = photo
+    return photo
+
+
 class TaskHUD:
     def __init__(self):
         import tkinter as tk
@@ -531,6 +575,7 @@ class TaskHUD:
         self.anim_row = None       # 正在播落勾动画的行
         self._anim_items = None
         self.user_hidden = False   # 用户主动点托盘隐藏的，看门狗不要管
+        self._menu_open = False    # 弹出菜单期间暂停置顶争抢，避免菜单被贴片压住
 
         self.root = tk.Tk()
         self.root.title("任务贴片")
@@ -605,13 +650,24 @@ class TaskHUD:
         self.event_q = queue.Queue()
         start_hotkey_listener(self.event_q)
 
-        # 一次性迁移：把老数据里手打的「1. 2.」前缀清掉，编号改由界面统一生成
+        # 数据迁移：清理手打序号；已下架或无法识别的平台统一回到未标记。
         migrated = False
+        valid_platforms = set(PLAT_MAP)
         for t in self.tasks:
             old = t.get("text", "")
             new = strip_number(old)
             if new != old:
                 t["text"] = new
+                migrated = True
+            platform = t.get("platform")
+            if platform in PLATFORM_MIGRATIONS:
+                new_platform = PLATFORM_MIGRATIONS[platform]
+            elif platform not in valid_platforms:
+                new_platform = "none"
+            else:
+                new_platform = platform
+            if new_platform != platform:
+                t["platform"] = new_platform
                 migrated = True
         if migrated:
             self.save()
@@ -705,6 +761,8 @@ class TaskHUD:
 
     def _assert_topmost(self):
         """把窗口重新压回 Z 序最顶：只动 Z 序，不抢焦点、不动位置。"""
+        if getattr(self, "_menu_open", False):
+            return
         hwnd = int(self.root.frame(), 16)
         u = ctypes.windll.user32
         u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
@@ -718,7 +776,7 @@ class TaskHUD:
         可见但被盖住时同样要拉回最前。
         """
         try:
-            if not self.user_hidden:
+            if not self.user_hidden and not self._menu_open:
                 hwnd = int(self.root.frame(), 16)
                 u = ctypes.windll.user32
                 if not u.IsWindowVisible(hwnd):
@@ -745,10 +803,7 @@ class TaskHUD:
             _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
         p = PT()
         ctypes.windll.user32.GetCursorPos(ctypes.byref(p))
-        try:
-            self.menu.tk_popup(p.x, p.y)
-        finally:
-            self.menu.grab_release()
+        self._popup_menu(self.menu, p.x, p.y)
 
     def show_from_taskbar(self):
         """从任务栏点回来：确保窗口可见、置顶、且在屏幕内。"""
@@ -796,6 +851,30 @@ class TaskHUD:
         return "TkDefaultFont"
 
     # ------------------------------------------------------------ 菜单 --
+
+    def _popup_menu(self, menu, x, y):
+        """在顶层贴片上方可靠地弹出菜单，并在菜单关闭后恢复置顶。"""
+        self._menu_open = True
+        try:
+            # Windows 原生弹出菜单可能被 TOPMOST 父窗口覆盖。先退出置顶层，
+            # 菜单关闭前看门狗与 _assert_topmost 都不会再把它抬回来。
+            self.root.attributes("-topmost", False)
+            hwnd = int(self.root.frame(), 16)
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+            self._menu_open = False
+            try:
+                if self.root.winfo_exists():
+                    self.root.attributes("-topmost", True)
+                    self._assert_topmost()
+            except Exception:
+                pass
 
     def build_menus(self):
         tk = self.tk
@@ -1087,10 +1166,7 @@ class TaskHUD:
         if kind == "tag":
             self.show_plat_menu(arg, e.x_root, e.y_root)
             return
-        try:
-            self.menu.tk_popup(e.x_root, e.y_root)
-        finally:
-            self.menu.grab_release()
+        self._popup_menu(self.menu, e.x_root, e.y_root)
 
     def row_at(self, y):
         """按每行的真实高度命中（两行的行更高）。"""
@@ -1357,14 +1433,15 @@ class TaskHUD:
         self.plat_menu.delete(0, "end")
         for key, name, _fg, _bg in PLATFORMS:
             mark = "  ✓" if t.get("platform") == key else ""
-            self.plat_menu.add_command(
-                label=f"{name}{mark}",
-                command=lambda k=key: self.set_platform(k),
-            )
-        try:
-            self.plat_menu.tk_popup(rx, ry)
-        finally:
-            self.plat_menu.grab_release()
+            options = {
+                "label": f"{name}{mark}",
+                "command": lambda k=key: self.set_platform(k),
+            }
+            icon = platform_icon(key, 16)
+            if icon is not None:
+                options.update(image=icon, compound="left")
+            self.plat_menu.add_command(**options)
+        self._popup_menu(self.plat_menu, rx, ry)
 
     def set_platform(self, key):
         order = self.sorted_tasks()
@@ -1460,17 +1537,13 @@ class TaskHUD:
         W = PANEL_W if self.expanded else CAPSULE_W
         lh = self._lh
 
-        # 先量出每行真实高度，再推导面板高度；平台标记包含色点和左右留白。
+        # 先量出每行真实高度，再推导面板高度；平台入口固定宽，名称长度不再挤压正文。
         layout = []
         list_total = 0
         if self.expanded and rows:
             yy = HEAD_H + 6
             for t in rows:
-                key0 = t.get("platform", "none")
-                if key0 != "none":
-                    tl = (W - 38) - self.f_tag.measure(PLAT_MAP[key0][0]) - 32
-                else:
-                    tl = W - 34
+                tl = W - 38 - TAG_W
                 rm = tl - TEXT_X - 12
                 f0 = self.f_done if t.get("done") else self.f_row
                 disp, nl = self._wrap_text(t.get("text", ""), f0, rm, 2)
@@ -1653,17 +1726,20 @@ class TaskHUD:
                                            outline=C_FAINT, width=1.2, fill="")
                 self._row_items[-1]["circle"] = circle_id
 
-            # 平台用“小色点 + 中性底”表达，品牌可辨认但不抢正文的视觉层级。
-            if key != "none":
-                name, fg, _bgc = PLAT_MAP[key]
-                px1, px2 = tag_left, W - 38
-                round_rect(cv, px1, cy - 10, px2, cy + 10, 10,
-                           fill=C_SURFACE, outline="")
-                dot = _darken(fg, 0.45) if is_done else fg
-                cv.create_oval(px1 + 7, cy - 3, px1 + 13, cy + 3,
-                               fill=dot, outline="")
-                cv.create_text(px1 + 20, cy, anchor="w", text=name,
-                               fill=C_DONE if is_done else C_SUB, font=self.f_tag)
+            # 每行都有固定尺寸的图标入口；未选择时显示“＋”，其他平台显示三点。
+            unmarked = key == "none"
+            px1, px2 = tag_left, tag_left + TAG_W
+            round_rect(cv, px1, cy - TAG_H // 2, px2, cy + TAG_H // 2, 10,
+                       fill=C_BG_HOVER if unmarked else C_SURFACE,
+                       outline="" if unmarked else C_BORDER)
+            icon = platform_icon(key, 20, dim=is_done)
+            if icon is not None:
+                cv.create_image((px1 + px2) // 2, cy, image=icon)
+            else:
+                fg = PLAT_MAP[key][1]
+                text_color = C_DONE if is_done else (C_FAINT if unmarked else fg)
+                cv.create_text((px1 + px2) // 2, cy, text=PLATFORM_FALLBACK.get(key, "•"),
+                               fill=text_color, font=self.f_tag)
 
             # 自动序号按当前排序生成；完成沉底或删除后，后续编号自动补齐。
             cv.create_text(NUMBER_X, cy, anchor="e", text=str(i + 1),
