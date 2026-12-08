@@ -27,7 +27,7 @@ from ctypes import wintypes
 # 对勾 / 进度环用 Pillow 4 倍超采样渲染抗锯齿——Tk 画布本身没有 AA，
 # 斜线和圆弧直接画全是像素阶梯。缺 Pillow 时退回画布原语（会有毛刺但能用）。
 try:
-    from PIL import Image as PILImage, ImageDraw as PILDraw, ImageTk
+    from PIL import Image as PILImage, ImageDraw as PILDraw, ImageTk, ImageFilter as PILImageFilter
     _HAS_PIL = True
 except Exception:
     _HAS_PIL = False
@@ -38,24 +38,24 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONF_PATH = os.path.join(APP_DIR, "hud_config.json")
 
 # ---------------------------------------------------------------- 外观 ----
-# X 风格：纯黑面板、清晰白字、中性灰层级与单一蓝色操作强调。
-# 平台识别使用小型品牌图标；大面积彩色胶囊会抢走任务正文的注意力。
+# 浅色液态玻璃：雾白渐变、环境色、柔和高光与蓝色主操作。
+# 这是 Tkinter/Pillow 拟态，不包含 WebGL2 真折射与液态弹簧。
 
-C_BG      = "#000000"
-C_BG_HOVER= "#0F1419"
-C_SURFACE = "#16181C"
-C_BORDER  = "#2F3336"
-C_HILITE  = "#2F3336"
-C_TEXT    = "#E7E9EA"
-C_DONE    = "#71767B"
-C_SUB     = "#A7B0B8"
-C_FAINT   = "#71767B"
-C_TRACK   = "#2F3336"
-C_ADD     = "#1D9BF0"
-C_ADD2    = "#4AABF5"
-C_MINT    = "#00BA7C"
-C_DEL     = "#71767B"
-C_DEL_HOT = "#F4212E"
+C_BG      = "#F5F8FC"
+C_BG_HOVER= "#EAF1FB"
+C_SURFACE = "#FFFFFF"
+C_BORDER  = "#DDE5EF"
+C_HILITE  = "#E7EEF7"
+C_TEXT    = "#202733"
+C_DONE    = "#788494"
+C_SUB     = "#596678"
+C_FAINT   = "#6F7C8D"
+C_TRACK   = "#D4DEE9"
+C_ADD     = "#2F7CF6"
+C_ADD2    = "#68A5FF"
+C_MINT    = "#2FAF83"
+C_DEL     = "#788595"
+C_DEL_HOT = "#E25563"
 C_HOVER_BG= C_BG_HOVER
 C_INK_FILL= C_ADD
 
@@ -67,18 +67,18 @@ KEY = "#010203"          # 透明色键，抠圆角用
 ALPHA_DEFAULT = 1.0
 ALPHA_CHOICES = [("不透明", 1.0), ("微透", 0.96), ("半透", 0.93), ("通透", 0.88)]
 
-ROW_H = 48
-HEAD_H = 88
-ADD_H = 44
+ROW_H = 52
+HEAD_H = 92
+ADD_H = 48
 MAX_ROWS = 10
-PANEL_W = 368
-CAPSULE_W = 236
-CAPSULE_H = 64
-CHECK_X = 26
-NUMBER_X = 48
-TEXT_X = 62
-TAG_W = 30
-TAG_H = 30
+PANEL_W = 384
+CAPSULE_W = 250
+CAPSULE_H = 68
+CHECK_X = 28
+NUMBER_X = 50
+TEXT_X = 66
+TAG_W = 32
+TAG_H = 32
 
 # 全局展开/收起热键。Ctrl+Alt+L 在这台机器上被别的程序占了，实测 H 空闲。
 HOTKEY_VK = 0x48
@@ -528,6 +528,114 @@ def smooth_ring(frac, track, color, size=40, scale=4):
     return photo
 
 
+def _mix_rgb(a, b, t):
+    return tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def glass_panel(width, height, radius):
+    """雾白面板：环境色 + 柔和高光/阴影。仅模拟材质，不做桌面真折射。"""
+    if not _HAS_PIL:
+        return None
+    cache_key = ("glass_panel", width, height, radius)
+    if cache_key in _GLYPH_CACHE:
+        return _GLYPH_CACHE[cache_key]
+    s = 3
+    W, H = width * s, height * s
+    rect = (3 * s, 2 * s, W - 4 * s, H - 5 * s)
+    rr = max(4, radius - 2) * s
+
+    mask = PILImage.new("L", (W, H), 0)
+    PILDraw.Draw(mask).rounded_rectangle(rect, radius=rr, fill=255)
+    top, bottom = (255, 255, 255), (237, 243, 250)
+    base = PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+    bd = PILDraw.Draw(base)
+    for y in range(H):
+        t = min(1.0, max(0.0, y / max(1, H - 1)))
+        bd.line((0, y, W, y), fill=_mix_rgb(top, bottom, t) + (255,))
+
+    # 清透玻璃需要背后有颜色可“承载”；淡蓝与薄荷绿只提供轻微环境反光。
+    ambient = PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+    ad = PILDraw.Draw(ambient)
+    ad.ellipse((int(W * 0.55), -int(H * 0.22), int(W * 1.16), int(H * 0.55)),
+               fill=(137, 184, 255, 80))
+    ad.ellipse((-int(W * 0.25), int(H * 0.58), int(W * 0.55), int(H * 1.30)),
+               fill=(158, 229, 207, 58))
+    ambient = ambient.filter(PILImageFilter.GaussianBlur(28 * s))
+    base = PILImage.alpha_composite(base, ambient)
+    frost = PILImage.new("RGBA", (W, H), (255, 255, 255, 54))
+    base = PILImage.alpha_composite(base, frost)
+    base.putalpha(mask)
+    img = base
+
+    rim = PILDraw.Draw(img)
+    rim.rounded_rectangle(rect, radius=rr, outline=(176, 195, 220, 96), width=s)
+    inner = (rect[0] + s, rect[1] + s, rect[2] - s, rect[3] - s)
+    rim.rounded_rectangle(inner, radius=max(2, rr - s), outline=(255, 255, 255, 210), width=s)
+    rim.line((rect[0] + rr, rect[1] + s // 2, rect[2] - rr, rect[1] + s // 2),
+             fill=(255, 255, 255, 245), width=s)
+
+    img = img.resize((width, height), PILImage.LANCZOS)
+    # Tk 的 transparentcolor 只认一种 RGB，半透明外阴影会被混成黑边。
+    # 外侧改用两级浅色实体投影，圆角外严格回填 KEY，内部仍保留渐变与高光。
+    final_rect = tuple(round(v / s) for v in rect)
+    final_radius = max(3, radius - 2)
+    final_mask = PILImage.new("L", (width, height), 0)
+    PILDraw.Draw(final_mask).rounded_rectangle(final_rect, radius=final_radius, fill=255)
+    opaque = PILImage.new("RGBA", (width, height), _hex_rgb(KEY) + (255,))
+    od = PILDraw.Draw(opaque)
+    for offset, color in ((3, (231, 237, 245, 255)), (2, (216, 227, 239, 255))):
+        shadow_rect = (final_rect[0], final_rect[1] + offset,
+                       final_rect[2], min(height - 1, final_rect[3] + offset))
+        od.rounded_rectangle(shadow_rect, radius=final_radius, fill=color)
+    opaque.paste(img.convert("RGB"), (0, 0), final_mask)
+    photo = ImageTk.PhotoImage(opaque)
+    _GLYPH_CACHE[cache_key] = photo
+    return photo
+
+
+def glass_control(width, height, radius, kind="plain"):
+    """控件级玻璃：plain / quiet / action 三种材质，统一顶部高光与软阴影。"""
+    if not _HAS_PIL:
+        return None
+    cache_key = ("glass_control", width, height, radius, kind)
+    if cache_key in _GLYPH_CACHE:
+        return _GLYPH_CACHE[cache_key]
+    s = 4
+    W, H = width * s, height * s
+    rect = (2 * s, s, W - 3 * s, H - 4 * s)
+    rr = max(3, radius - 1) * s
+    action = kind == "action"
+    top = (103, 172, 255) if action else ((247, 250, 253) if kind == "quiet" else (255, 255, 255))
+    bottom = (47, 124, 246) if action else ((231, 238, 247) if kind == "quiet" else (235, 242, 250))
+
+    shadow = PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = PILDraw.Draw(shadow)
+    shadow_color = (47, 124, 246, 58) if action else (65, 88, 122, 30)
+    sd.rounded_rectangle((rect[0], rect[1] + 2 * s, rect[2], rect[3] + 2 * s),
+                         radius=rr, fill=shadow_color)
+    shadow = shadow.filter(PILImageFilter.GaussianBlur(2 * s))
+
+    mask = PILImage.new("L", (W, H), 0)
+    PILDraw.Draw(mask).rounded_rectangle(rect, radius=rr, fill=255)
+    base = PILImage.new("RGBA", (W, H), (0, 0, 0, 0))
+    bd = PILDraw.Draw(base)
+    for y in range(H):
+        t = min(1.0, max(0.0, y / max(1, H - 1)))
+        bd.line((0, y, W, y), fill=_mix_rgb(top, bottom, t) + (255,))
+    base.putalpha(mask)
+    img = PILImage.alpha_composite(shadow, base)
+    rim = PILDraw.Draw(img)
+    rim.rounded_rectangle(rect, radius=rr,
+                          outline=(255, 255, 255, 175 if action else 245), width=s)
+    rim.line((rect[0] + rr, rect[1] + s // 2, rect[2] - rr, rect[1] + s // 2),
+             fill=(255, 255, 255, 125 if action else 255), width=s)
+
+    img = img.resize((width, height), PILImage.LANCZOS)
+    photo = ImageTk.PhotoImage(img)
+    _GLYPH_CACHE[cache_key] = photo
+    return photo
+
+
 def platform_icon(key, size=20, dim=False):
     """加载本地平台图标并缓存 Tk 图片；完成态只降低不透明度，不改变品牌色。"""
     if not _HAS_PIL:
@@ -603,8 +711,8 @@ class TaskHUD:
         self.latin = next((n for n in ("Segoe UI Variable Text", "Segoe UI") if n in avail), self.family)
         self.display = "Segoe UI Variable Display" if "Segoe UI Variable Display" in avail else self.latin
         self.f_big = tkfont.Font(family=self.family, size=12)
-        self.f_num = tkfont.Font(family=self.display, size=27, weight="bold")
-        self.f_cap = tkfont.Font(family=self.display, size=20, weight="bold")
+        self.f_num = tkfont.Font(family=self.display, size=30, weight="bold")
+        self.f_cap = tkfont.Font(family=self.display, size=22, weight="bold")
         self.f_row = tkfont.Font(family=self.family, size=11)
         self.f_done = tkfont.Font(family=self.family, size=11)
         self.f_tiny = tkfont.Font(family=self.family, size=9)
@@ -879,7 +987,7 @@ class TaskHUD:
     def build_menus(self):
         tk = self.tk
         self.menu = tk.Menu(self.root, tearoff=0, bg=C_BG, fg=C_TEXT, bd=0,
-                            activebackground=C_SURFACE, activeforeground=C_TEXT,
+                            activebackground=C_BG_HOVER, activeforeground=C_TEXT,
                             font=(self.family, 9))
         self.menu.add_command(label="添加任务", command=self.open_entry)
         self.menu.add_command(label="显示 / 隐藏", command=self.toggle_visible)
@@ -888,7 +996,7 @@ class TaskHUD:
         self.menu.add_separator()
 
         amenu = tk.Menu(self.menu, tearoff=0, bg=C_BG, fg=C_TEXT, bd=0,
-                        activebackground=C_SURFACE, activeforeground=C_TEXT,
+                        activebackground=C_BG_HOVER, activeforeground=C_TEXT,
                         font=(self.family, 9))
         for label, val in ALPHA_CHOICES:
             amenu.add_command(label=label, command=lambda v=val: self.set_alpha(v))
@@ -900,7 +1008,7 @@ class TaskHUD:
         self.menu.add_command(label="退出", command=self.root.destroy)
 
         self.plat_menu = tk.Menu(self.root, tearoff=0, bg=C_BG, fg=C_TEXT, bd=0,
-                                 activebackground=C_SURFACE, activeforeground=C_TEXT,
+                                 activebackground=C_BG_HOVER, activeforeground=C_TEXT,
                                  font=(self.family, 9))
         self.plat_target = -1
 
@@ -1571,10 +1679,14 @@ class TaskHUD:
         self.hover_row = -1
         self.hover_btn = None
 
-        # 展开态是卡片，收起态变成真正的半高圆角胶囊。
-        radius = 22 if self.expanded else H // 2
-        round_rect(cv, 1, 1, W - 1, H - 1, radius,
-                   fill=C_BG, outline=C_BORDER, width=1)
+        # 大圆角雾白面板，Pillow 生成柔和阴影与高光；无 Pillow 时退回平面浅色。
+        radius = 26 if self.expanded else H // 2
+        panel = glass_panel(W, H, radius)
+        if panel is not None:
+            cv.create_image(0, 0, anchor="nw", image=panel)
+        else:
+            round_rect(cv, 1, 1, W - 1, H - 1, radius,
+                       fill=C_BG, outline=C_BORDER, width=1)
 
         # ---------------- 顶栏 / 胶囊 ----------------
         if self.expanded:
@@ -1597,7 +1709,7 @@ class TaskHUD:
                 if bb:
                     cv.move(item, 0, round(CAPSULE_H / 2 - (bb[1] + bb[3]) / 2))
 
-        # 同一个进度环贯穿卡片与胶囊，完成前使用 X 蓝，全部完成转为绿色。
+        # 同一个进度环贯穿卡片与胶囊，完成前使用强调蓝，全部完成转为绿色。
         if total:
             frac = done_n / total
             rc = W - (44 if self.expanded else 48)
@@ -1726,12 +1838,16 @@ class TaskHUD:
                                            outline=C_FAINT, width=1.2, fill="")
                 self._row_items[-1]["circle"] = circle_id
 
-            # 每行都有固定尺寸的图标入口；未选择时显示“＋”，其他平台显示三点。
+            # 每行都有固定尺寸的玻璃图标入口；未选择时显示“＋”，其他平台显示三点。
             unmarked = key == "none"
             px1, px2 = tag_left, tag_left + TAG_W
-            round_rect(cv, px1, cy - TAG_H // 2, px2, cy + TAG_H // 2, 10,
-                       fill=C_BG_HOVER if unmarked else C_SURFACE,
-                       outline="" if unmarked else C_BORDER)
+            control = glass_control(TAG_W, TAG_H, 12, "quiet" if unmarked else "plain")
+            if control is not None:
+                cv.create_image(px1, cy - TAG_H // 2, anchor="nw", image=control)
+            else:
+                round_rect(cv, px1, cy - TAG_H // 2, px2, cy + TAG_H // 2, 12,
+                           fill=C_BG_HOVER if unmarked else C_SURFACE,
+                           outline=C_BORDER)
             icon = platform_icon(key, 20, dim=is_done)
             if icon is not None:
                 cv.create_image((px1 + px2) // 2, cy, image=icon)
@@ -1786,13 +1902,18 @@ class TaskHUD:
 
             self._rows.append((y, tag_left, room, h))
 
-        # ---------------- 添加行 ----------------
-        cv.create_line(18, add_y, W - 18, add_y, fill=C_BORDER)
+        # 添加是此屏唯一的主操作，使用一枚蓝色玻璃胶囊，不与其他控件争抢强调。
         if not self.editing:
             bcy = add_y + ADD_H // 2
-            cv.create_text(26, bcy, text="+", fill=C_ADD, font=self.f_plus)
-            cv.create_text(48, bcy, anchor="w", text="添加任务",
-                           fill=C_ADD, font=self.f_big)
+            action = glass_control(W - 36, 40, 20, "action")
+            if action is not None:
+                cv.create_image(18, bcy - 20, anchor="nw", image=action)
+            else:
+                round_rect(cv, 18, bcy - 18, W - 18, bcy + 18, 18,
+                           fill=C_ADD, outline="")
+            cv.create_text(40, bcy, text="+", fill="#FFFFFF", font=self.f_plus)
+            cv.create_text(64, bcy, anchor="w", text="添加任务",
+                           fill="#FFFFFF", font=self.f_big)
 
         if more:
             cv.create_text(W / 2, add_y + ADD_H + 8,
